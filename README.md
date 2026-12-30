@@ -14,14 +14,16 @@ TokTakenWin 是 [TokTaken](https://github.com/Hanmo123/TokTaken) 的 Windows x64
 | 应用 | 实时采集 | 历史来源 |
 | --- | --- | --- |
 | Codex App、CLI 和 IDE | 四个生命周期事件 | JSONL 和 Zstandard 归档 |
-| Antigravity CLI | PostInvocation、Stop | 会话数据库和步骤详情 |
+| Antigravity 桌面版和 CLI | PostInvocation、Stop | 各自的会话数据库和步骤详情 |
 | Claude Code | PostToolUse、Stop、SubagentStop、SessionEnd | 主会话及子会话记录 |
 | OpenCode | 事件插件 | SQLite |
 | Pi | 会话扩展 | JSONL |
 | OpenClaw | Gateway 插件 | SQLite 和 JSONL |
 | DeepSeek Harness | 仅历史记录 | Zstandard 会话文件 |
 
-OpenClaw 首次安装需要在「应用钩子」单独开启，插件会申请读取会话的权限。安装程序会接管已经安装的 TokTaken 统计插件。更新扩展后，请重新加载对应应用。
+Antigravity 桌面版和 CLI 共用一组钩子。客户端根据回调路径和会话编号选择对应的数据目录，分别统计两种应用的用量。「同步活动」会显示每次采集及后续同步所涉及的应用和钩子事件。批量导入的历史记录只显示来源应用。
+
+更新 TokTakenWin 时，已加载的钩子命令会在下次触发时调用原路径下的新版程序。首次安装、修改命令或更新宿主已载入的扩展脚本时，请重新加载对应的会话或扩展。OpenClaw 首次安装需要在「应用钩子」单独开启，插件会申请读取会话的权限。
 
 ## 项目权限
 
@@ -36,6 +38,8 @@ OpenClaw 首次安装需要在「应用钩子」单独开启，插件会申请�
 ## 命令行
 
 安装目录下的 `ttw.exe` 支持 PowerShell 和脚本。直接运行可打开主窗口，`--help` 显示详细参数。
+
+`ttw index agy` 和 `ttw sync agy` 同时读取 Antigravity 桌面版和 CLI。单独处理时，桌面版使用 `antigravity-app`，CLI 使用 `antigravity-cli`。
 
 ```powershell
 $ttw = "$env:LOCALAPPDATA\TokTakenWin\ttw.exe"

@@ -24,7 +24,7 @@ import * as echarts from "echarts/core";
 import { BarChart } from "echarts/charts";
 import { GridComponent, TooltipComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
-import { Management, type Target } from "./management";
+import { hookLabel, Management, type Target } from "./management";
 import "./style.css";
 
 echarts.use([BarChart, GridComponent, TooltipComponent, CanvasRenderer]);
@@ -33,6 +33,7 @@ type Usage = { input: number; output: number; cache: number; tokens: number; req
 type Activity = {
   at: number; kind: "history" | "realtime" | "hook" | "background"; count: number;
   duplicates: number; status: number; error: string | null;
+  sources: { harness: string; event: string | null }[];
 };
 type Snapshot = {
   host: string; now: number; pending: number; livePending: number; indexed: number; history: number;
@@ -52,6 +53,7 @@ const defaultEndpoint = "https://token.nullatom.com";
 const applications: Record<string, string> = {
   codex: "Codex", opencode: "OpenCode", "claude-code": "Claude Code", pi: "Pi",
   "codex-app": "Codex App", "codex-cli": "Codex CLI",
+  antigravity: "Antigravity", "antigravity-app": "Antigravity 桌面版",
   "antigravity-cli": "Antigravity CLI", "deepseek-harness": "DeepSeek Harness", openclaw: "OpenClaw",
 };
 const periods = [7, 14, 30].map(days => ({ value: String(days), label: days + " 天" }));
@@ -321,7 +323,7 @@ function Hooks({ hooks, busy, install }: { hooks: Snapshot["hooks"]; busy: strin
         loading={busy === "install"} onClick={install}>{complete ? "重新安装" : "安装钩子"}</Button>
     </div>
     <ul className="hooks">{entries.map(([name, active]) => <li key={name}>
-      {applications[name] ?? name}
+      {hookLabel(applications, name)}
       <Badge appearance="dot" variant={active ? "success" : "neutral"}>{active ? "已安装" : "未安装"}</Badge>
     </li>)}</ul>
   </LayerCard>;
@@ -334,15 +336,40 @@ function ActivityLog({ data }: { data: Snapshot }) {
       <LayerDialog.Title>同步活动</LayerDialog.Title>
       <LayerDialog.Description>{data.targets.length ? data.targets.length + " 个同步服务" : "仅在本机统计"} · 已索引 {integer.format(data.indexed)} 条 · 待同步 {integer.format(data.pending)} 条 · 实时待处理 {integer.format(data.livePending)} 条</LayerDialog.Description>
       <LayerDialog.Body>
-        <ul className="events">{data.activity.map((item, i) => <li key={i}>
-          <div className="event">
-            <time>{dateTime.format(item.at * 1000)}</time><strong>{kinds[item.kind]}</strong>
-            <span>{item.count} 条{item.duplicates > 0 && " · 重复 " + item.duplicates + " 条"}</span>
-            <Badge variant={item.error ? "error" : "success"}>{item.error ? "失败" : "成功"}{item.status > 0 && " " + item.status}</Badge>
-          </div>
-          {item.error && <p className="text-kumo-danger">{item.error}</p>}
-        </li>)}</ul>
-        {!data.activity.length && <div className="placeholder">暂无同步活动</div>}
+        {data.activity.length ? <Table className="events" layout="fixed" aria-label="同步活动记录">
+          <colgroup>
+            <col className="activity-time" /><col className="activity-kind" /><col />
+            <col className="activity-count" /><col className="activity-result" />
+          </colgroup>
+          <Table.Header sticky><Table.Row>
+            <Table.Head>时间</Table.Head><Table.Head>活动</Table.Head><Table.Head>应用与钩子</Table.Head>
+            <Table.Head>条数</Table.Head><Table.Head>状态</Table.Head>
+          </Table.Row></Table.Header>
+          {data.activity.map((item, i) => <Table.Body key={i}>
+            <Table.Row>
+              <Table.Cell><time>{dateTime.format(item.at * 1000)}</time></Table.Cell>
+              <Table.Cell><strong>{kinds[item.kind]}</strong></Table.Cell>
+              <Table.Cell>
+                {item.sources.length ? item.sources.map(({ harness, event }) =>
+                  <div className="activity-source" key={harness + "/" + event}>
+                    <span>{applications[harness] ?? harness}</span>
+                    {event && <small>{event}</small>}
+                  </div>) : <span className="text-kumo-subtle">—</span>}
+              </Table.Cell>
+              <Table.Cell>
+                {integer.format(item.count)}
+                {item.duplicates > 0 && <small>重复 {integer.format(item.duplicates)}</small>}
+              </Table.Cell>
+              <Table.Cell><div className="activity-status">
+                {item.status > 0 && <small>HTTP {item.status}</small>}
+                <Badge variant={item.error ? "error" : "success"}>{item.error ? "失败" : "成功"}</Badge>
+              </div></Table.Cell>
+            </Table.Row>
+            {item.error && <Table.Row className="activity-error">
+              <Table.Cell colSpan={5} className="text-kumo-danger">{item.error}</Table.Cell>
+            </Table.Row>}
+          </Table.Body>)}
+        </Table> : <div className="placeholder">暂无同步活动</div>}
       </LayerDialog.Body>
     </LayerDialog.Content>
   </LayerDialog.Root>;

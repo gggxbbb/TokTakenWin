@@ -29,6 +29,9 @@ const tabs = [
   { value: "hooks", label: "应用钩子" },
 ];
 const names = ["codex", "antigravity-cli", "claude-code", "opencode", "pi", "openclaw"];
+const historyNames = ["all", ...names.flatMap(id => id === "antigravity-cli" ? ["antigravity-app", id] : [id]), "deepseek-harness"];
+export const hookLabel = (apps: Props["applications"], id: string) =>
+  id === "antigravity-cli" ? apps.antigravity : apps[id] ?? id;
 const actions = { install: "安装", update: "更新", uninstall: "卸载" };
 const number = new Intl.NumberFormat("zh-CN");
 const manage = <T,>(args: string[]) => invoke<T>("manage", { args });
@@ -46,7 +49,7 @@ function EditDialog({ dialog, close, applications, reload }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const title = dialog.type === "service" ? (target ? "编辑同步服务" : "添加同步服务")
-    : dialog.type === "remove" ? "移除同步服务" : actions[dialog.action] + " " + applications[dialog.id] + " 钩子";
+    : dialog.type === "remove" ? "移除同步服务" : actions[dialog.action] + " " + hookLabel(applications, dialog.id) + " 钩子";
   async function save() {
     setError("");
     setBusy(true);
@@ -213,7 +216,7 @@ export function Management({ data, applications, reload }: Props) {
         <h2>导入历史用量</h2>
         <div className="two-fields">
           <Select label="应用" value={harness} onValueChange={value => { if (value) { setHarness(value); setDirectory(""); } }}
-            items={["all", ...names, "deepseek-harness"].map(id => ({ value: id, label: applications[id] ?? "全部应用" }))} />
+            items={historyNames.map(id => ({ value: id, label: applications[id] ?? "全部应用" }))} />
           <Input label="起始时间" value={since} placeholder="24h、7d 或 YYYY-MM-DD" onChange={e => setSince(e.target.value)} />
           <Input label="会话编号" value={session} placeholder="全部会话" onChange={e => setSession(e.target.value)} />
           <Input label="扫描并发数" type="number" value={concurrency} min={1} max={16} onChange={e => setConcurrency(e.target.value)} />
@@ -257,7 +260,7 @@ export function Management({ data, applications, reload }: Props) {
       <Table aria-label="应用钩子列表">
         <Table.Header><Table.Row><Table.Head>应用</Table.Head><Table.Head>状态</Table.Head><Table.Head>操作</Table.Head></Table.Row></Table.Header>
         <Table.Body>{names.map(id => <Table.Row key={id}>
-          <Table.Cell>{applications[id]}</Table.Cell>
+          <Table.Cell>{hookLabel(applications, id)}</Table.Cell>
           <Table.Cell><Badge variant={data.hooks[id] ? "success" : "neutral"} appearance="dot">{data.hooks[id] ? "已安装" : "未安装"}</Badge></Table.Cell>
           <Table.Cell><div className="action-row">
             {data.hooks[id] && <Button size="sm" variant="ghost" onClick={() => setDialog({ type: "hook", action: "uninstall", id })}>卸载</Button>}

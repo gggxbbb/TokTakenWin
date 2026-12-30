@@ -27,13 +27,13 @@ mod privacy_tests;
 
 // 只选择本轮已授权的项目编号。路径和本地别名均不读入发送线程。
 const LIVE_SQL: &str = "
-    SELECT t.id, a.wire, t.payload FROM live t
+    SELECT t.id, a.wire, t.payload, t.hook_event FROM live t
     JOIN access a ON a.project=t.project AND a.allowed=1 AND a.target=?1
     WHERE t.ended BETWEEN ?2 AND ?3 AND NOT EXISTS(
         SELECT 1 FROM receipts r WHERE r.target=a.target AND r.kind='realtime' AND r.record=t.id)
     ORDER BY t.ended, t.id LIMIT ?4";
 const HISTORY_SQL: &str = "
-    SELECT t.id, a.wire, t.payload FROM turns t
+    SELECT t.id, a.wire, t.payload, t.hook_event FROM turns t
     JOIN access a ON a.project=t.project AND a.allowed=1 AND a.target=?1
     WHERE NOT EXISTS(SELECT 1 FROM receipts r WHERE r.target=a.target AND r.kind='history' AND r.record=t.id)
         AND (?2=0 OR t.id IN (SELECT id FROM sync_scope))
@@ -43,6 +43,7 @@ struct Record {
     id: String,
     project: String,
     payload: String,
+    origin: storage::Origin,
 }
 
 fn valid_id(raw: &str) -> bool {
@@ -69,11 +70,13 @@ fn allowed_shape(value: &Value) -> bool {
 
 impl Record {
     fn load(row: &rusqlite::Row<'_>) -> Result<(Self, Value)> {
-        let record = Self { id: row.get(0)?, project: row.get(1)?, payload: row.get(2)? };
-        let mut value: Value = serde_json::from_str(&record.payload).context("队列数据格式无效")?;
+        let payload: String = row.get(2)?;
+        let mut value: Value = serde_json::from_str(&payload).context("队列数据格式无效")?;
+        let harness = value["harness"].as_str().filter(|s| !s.is_empty()).context("队列中缺少应用名称")?;
+        let record = Self { id: row.get(0)?, project: row.get(1)?, payload,
+            origin: storage::Origin { harness: harness.to_owned(), event: row.get("hook_event")? } };
         ensure!(
             valid_id(&record.project) && value["identityVersion"] == 2
-                && value["harness"].as_str().is_some_and(|h| !h.is_empty())
                 && value["requests"].as_array().is_some_and(|a| !a.is_empty())
                 && allowed_shape(&value),
             "队列包含无效的统计字段"
@@ -165,7 +168,8 @@ fn receipt(
             update.execute(params![target,kind(live),status,error,row.id,row.project,row.payload])?;
         }
     }
-    storage::log(&tx, kind(live), batch.records.len(), duplicates, status, error)?;
+    storage::log(&tx, kind(live), batch.records.len(), duplicates, status, error,
+        batch.records.iter().map(|r| &r.origin))?;
     tx.commit()?;
     Ok(())
 }
@@ -235,7 +239,8 @@ fn acknowledge(conn:&Connection,target:&str,live:bool,batches:&[Batch],
                 if matches!(failure.status,400|413|422) {
                     receipt(conn,target,batch,live,0,failure.status,Some(failure.message))?;
                 } else {
-                    storage::log(conn, kind(live), batch.records.len(), 0, failure.status, Some(failure.message))?;
+                    storage::log(conn, kind(live), batch.records.len(), 0, failure.status, Some(failure.message),
+                        batch.records.iter().map(|r| &r.origin))?;
                 }
                 if failure.delay.is_some() {
                     delay = delay.max(failure.delay);
@@ -272,7 +277,7 @@ pub fn diagnostics(name:Option<&str>,repair:bool)->Result<Value>{
     let mut requeued=0;
     if repair {
         for (table,kind) in [("turns","history"),("live","realtime")] {
-            let mut q=tx.prepare(&format!("SELECT t.id,a.wire,t.payload,r.target FROM receipts r
+            let mut q=tx.prepare(&format!("SELECT t.id,a.wire,t.payload,r.target,t.hook_event FROM receipts r
                 JOIN {table} t ON t.id=r.record JOIN access a ON a.project=t.project AND a.target=r.target
                 WHERE r.kind=?1 AND r.error IS NOT NULL AND a.allowed=1 AND (?2 IS NULL OR r.target=?2)
                 AND (?1='history' OR t.ended BETWEEN unixepoch()-300 AND unixepoch())"))?;

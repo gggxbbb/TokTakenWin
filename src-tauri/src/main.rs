@@ -28,6 +28,7 @@ use std::path::PathBuf;
 pub struct Collection {
     pub turns: Vec<Value>,
     pub pulses: Vec<Value>,
+    pub agy_cursor: Option<agy::Cursor>,
 }
 
 pub fn home() -> PathBuf {

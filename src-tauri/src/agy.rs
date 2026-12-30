@@ -4,7 +4,7 @@ use crate::{home, now, Collection};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use prost::Message;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -13,7 +13,24 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use url::Url;
 
-const HOST: &str = "antigravity-cli";
+mod cursor;
+pub use cursor::Cursor;
+
+#[derive(Clone, Copy)]
+pub struct Product {
+    pub harness: &'static str,
+    folder: &'static str,
+}
+
+pub const DESKTOP: Product = Product { harness: "antigravity-app", folder: "antigravity" };
+pub const CLI: Product = Product { harness: "antigravity-cli", folder: "antigravity-cli" };
+const PRODUCTS: [Product; 2] = [DESKTOP, CLI];
+
+impl Product {
+    fn root(self) -> PathBuf {
+        home().join(".gemini").join(self.folder)
+    }
+}
 
 // 只声明统计所需的 Protobuf 字段。消息正文、工具参数等内容由 prost 跳过。
 #[derive(Clone, Message)]
@@ -155,42 +172,102 @@ impl Step {
 
 }
 
-fn root() -> PathBuf {
-    home().join(".gemini/antigravity-cli")
-}
+const REGULAR: &str = "transcript.jsonl";
+const FULL: &str = "transcript_full.jsonl";
 
-fn transcript(dir:&Path,id: &str, input: &Value) -> Result<PathBuf> {
-    let logs = dir.join("brain").join(id).join(".system_generated/logs");
-    let provided = input["transcriptPath"].as_str().map(Path::new);
-    let full = logs.join("transcript_full.jsonl");
-    let regular = logs.join("transcript.jsonl");
-    let full_named = provided.is_some_and(|p| p.file_name() == full.file_name());
-    if full_named || (!regular.try_exists()? && full.try_exists()?) {
-        return Ok(full);
+fn transcript(folder: &Path, preferred: Option<&str>) -> Result<Option<PathBuf>> {
+    let logs = folder.join(".system_generated").join("logs");
+    for name in [REGULAR, FULL] {
+        if preferred.is_some_and(|p| p != name) { continue; }
+        let file = logs.join(name);
+        if file.try_exists()? {
+            ensure!(same_path(&file.canonicalize()?, &std::path::absolute(&file)?),
+                "Antigravity 会话记录指向了其他目录");
+            return Ok(Some(file));
+        }
     }
-    Ok(regular)
+    Ok(None)
 }
 
-fn load_steps(file: &Path) -> Result<Vec<Step>> {
-    let mut reader = BufReader::new(fs::File::open(file)?);
-    let mut line = String::new();
+fn hint(value: &Value) -> Result<Option<PathBuf>> {
+    if value.is_null() { return Ok(None); }
+    let raw = value.as_str().context("Antigravity 会话路径格式无效")?.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    };
+    let path = if raw.starts_with("file:") {
+        Url::parse(raw)?.to_file_path().map_err(|_| anyhow::anyhow!("会话文件地址无效"))?
+    } else {
+        PathBuf::from(raw)
+    };
+    ensure!(path.is_absolute(), "Antigravity 需要绝对会话路径");
+    Ok(Some(path))
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let normalize = |p: &Path| p.to_str().and_then(crate::project_key);
+    normalize(a).zip(normalize(b)).is_some_and(|(a, b)| a.eq_ignore_ascii_case(&b))
+}
+
+pub struct Session<'a> {
+    pub product: Product,
+    dir: PathBuf,
+    id: &'a str,
+    file: PathBuf,
+}
+
+pub fn resolve(input: &Value) -> Result<Session<'_>> {
+    let id = input["conversationId"].as_str().context("缺少 Antigravity 会话 ID")?.trim();
+    ensure!(!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
+        "Antigravity 会话 ID 无效");
+    let path = hint(&input["transcriptPath"])?;
+    let artifact = if path.is_none() { hint(&input["artifactDirectoryPath"])? } else { None };
+    // 两个产品共用同一组命令。回调路径只用于辨认来源，文件始终从对应的会话目录打开。
+    let mut found = None;
+    for product in PRODUCTS {
+        let dir = product.root();
+        let folder = dir.join("brain").join(id);
+        let selected = if let Some(file) = &path {
+            let logs = folder.join(".system_generated").join("logs");
+            let Some(name) = [REGULAR, FULL].into_iter().find(|name| same_path(file, &logs.join(name)))
+                else { continue };
+            Some(name)
+        } else {
+            if artifact.as_ref().is_some_and(|p| !same_path(p, &folder)) { continue; }
+            None
+        };
+        if let Some(file) = transcript(&folder, selected)? {
+            ensure!(found.is_none(), "桌面版和 CLI 均存在该会话，缺少可区分来源的记录路径");
+            found = Some(Session { product, dir, id, file });
+        }
+    }
+    found.context("未在 Antigravity 桌面版或 CLI 的会话目录中找到对应记录")
+}
+
+fn read_steps(mut reader: impl BufRead, incremental: bool) -> Result<(Vec<Step>, u64)> {
+    let mut line = Vec::new();
+    let mut consumed = 0;
     let mut steps = BTreeMap::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let bytes = reader.read_until(b'\n', &mut line)?;
+        if bytes == 0 || (incremental && !line.ends_with(b"\n")) {
             break;
         }
-        if line.trim().is_empty() {
+        consumed += bytes as u64;
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let step = match serde_json::from_str::<Step>(&line) {
+        let step = match serde_json::from_slice::<Step>(&line) {
             Ok(step) => step,
-            Err(e) if e.is_eof() && !line.ends_with('\n') => break,
+            Err(e) if e.is_eof() && !line.ends_with(b"\n") => break,
             Err(e) => return Err(e).context("无法读取 Antigravity 步骤"),
         };
-        steps.insert(step.step_index, step);
+        if !incremental || step.kind == "PLANNER_RESPONSE" {
+            steps.insert(step.step_index, step);
+        }
     }
-    Ok(steps.into_values().collect())
+    Ok((steps.into_values().collect(), consumed))
 }
 
 fn enrich(dir:&Path,id: &str, steps: &mut [Step]) -> Result<()> {
@@ -218,11 +295,15 @@ fn enrich(dir:&Path,id: &str, steps: &mut [Step]) -> Result<()> {
 }
 
 fn workspace(uri: &str) -> Option<String> {
-    if uri.starts_with("file:") {
+    let mut project = if uri.starts_with("file:") {
         let path = Url::parse(uri).ok()?.to_file_path().ok()?;
-        return local_project(path.to_str()?);
-    }
-    local_project(uri)
+        local_project(path.to_str()?)?
+    } else {
+        local_project(uri)?
+    };
+    // Windows 盘符忽略大小写，目录名保留原样。
+    project.get_mut(..1)?.make_ascii_uppercase();
+    Some(project)
 }
 
 // 会话可能挂载多个工作区。仅在所有已声明的路径指向同一项目时归属用量。
@@ -243,42 +324,78 @@ fn one_project(recorded: &Value, provided: &Value) -> Option<String> {
     key
 }
 
-#[derive(Default)]
 struct Source {
+    harness: &'static str,
     project: Option<String>,
     subagent: bool,
+    confirmed: bool,
+    conflict: bool,
 }
 
-fn source(dir:&Path,id: &str, input: &Value) -> Result<Source> {
-    let mut src = Source::default();
-    let mut recorded = Value::Null;
-    let path = dir.join("conversation_summaries.db");
-    if path.try_exists()? {
-        let db = open_db(&path)?;
-        let summary = db.query_row(
-            "SELECT workspace_uris, COALESCE(NULLIF(parent_conversation_id,''),NULLIF(spawner_conversation_id,'')) IS NOT NULL
-             FROM conversation_summaries WHERE conversation_id=?1",
-            [id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?))
-        ).optional()?;
-        if let Some((uris, subagent)) = summary {
-            src.subagent = subagent;
-            if let Some(raw) = uris.filter(|v| !v.trim().is_empty()) {
-                recorded = serde_json::from_str(&raw)?;
-            }
+impl Source {
+    fn assign(&self, record: &mut Value) {
+        if let Some(key) = &self.project {
+            record["projectKey"] = json!(key);
         }
+        if self.confirmed { record["confirmedWorkspace"] = json!(true); }
+        if self.conflict { record["workspaceConflict"] = json!(true); }
     }
-    src.project = one_project(&recorded, &input["workspacePaths"]);
-    Ok(src)
+}
+
+struct Summaries {
+    db: Connection,
+    query: String,
+}
+
+impl Summaries {
+    fn open(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join("conversation_summaries.db");
+        if !path.try_exists()? { return Ok(None); }
+        let db = open_db(&path)?;
+        let columns = db.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(columns.iter().any(|s| s == "conversation_id"), "Antigravity 会话摘要缺少会话编号");
+        let field = |name: &'static str| if columns.iter().any(|s| s == name) { name } else { "NULL" };
+        let query = format!(
+            "SELECT {}, COALESCE(NULLIF(TRIM({}),''),NULLIF(TRIM({}),'')) FROM conversation_summaries
+             WHERE conversation_id=?1", field("workspace_uris"), field("parent_conversation_id"),
+            field("spawner_conversation_id")
+        );
+        Ok(Some(Self { db, query }))
+    }
+
+    fn lookup(&self, id: &str) -> Result<Summary> {
+        let row = self.db.prepare_cached(&self.query)?.query_row([id], |r|
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        ).optional()?;
+        let Some((workspaces, parent)) = row else { return Ok(Summary::default()) };
+        let workspaces = workspaces.filter(|s| !s.trim().is_empty()).as_deref()
+            .map(serde_json::from_str).transpose()?.unwrap_or(Value::Null);
+        Ok(Summary { workspaces, parent })
+    }
+}
+
+#[derive(Default)]
+struct Summary {
+    workspaces: Value,
+    parent: Option<String>,
+}
+
+impl Summary {
+    fn source(&self, session: &Session<'_>, input: &Value) -> Source {
+        let provided = &input["workspacePaths"];
+        let project = one_project(&self.workspaces, provided);
+        let declared = |v: &Value| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty);
+        let conflict = project.is_none() && (declared(&self.workspaces) || declared(provided));
+        let confirmed = project.is_some() && declared(&self.workspaces)
+            && same_path(&session.dir, &session.product.root());
+        Source { harness: session.product.harness, project, subagent: self.parent.is_some(), confirmed, conflict }
+    }
 }
 
 fn pulses(id: &str, input: &Value, steps: &[Step], src: &Source, out: &mut Collection) {
-    let start = steps.iter().rposition(|s| s.kind == "USER_INPUT").unwrap_or(0);
-    let initial = input["initialNumSteps"].as_u64().unwrap_or(0);
     let mut items = Vec::new();
-    for step in &steps[start..] {
-        if step.step_index < initial {
-            continue;
-        }
+    for step in steps {
         let Some(mut item) = step.usage(true) else { continue };
         item["requestId"] = json!(format!("{id}:step:{}", step.step_index));
         item["occurredAt"] = json!(iso(step.at()).unwrap_or_else(now));
@@ -286,10 +403,8 @@ fn pulses(id: &str, input: &Value, steps: &[Step], src: &Source, out: &mut Colle
         items.push(item);
     }
     for chunk in items.chunks(100) {
-        let mut batch = json!({ "sessionId": id, "harness": HOST, "requests": chunk });
-        if let Some(key) = &src.project {
-            batch["projectKey"] = json!(key);
-        }
+        let mut batch = json!({ "sessionId": id, "harness": src.harness, "requests": chunk });
+        src.assign(&mut batch);
         out.pulses.push(batch);
     }
 }
@@ -388,12 +503,10 @@ fn turn(id: &str, steps: &[Step], src: &Source, input: &Value, latest: bool) -> 
         _ => "completed",
     };
     let mut turn = json!({
-        "sessionId": id, "turnId": format!("{id}:t:{}", first.step_index), "harness": HOST, "status": status,
+        "sessionId": id, "turnId": format!("{id}:t:{}", first.step_index), "harness": src.harness, "status": status,
     });
     turn["requests"] = Value::Array(requests);
-    if let Some(key) = &src.project {
-        turn["projectKey"] = json!(key);
-    }
+    src.assign(&mut turn);
     if let Some((asked, key)) = waiting {
         activity.wait(asked, end, Some(key));
     }
@@ -401,55 +514,75 @@ fn turn(id: &str, steps: &[Step], src: &Source, input: &Value, latest: bool) -> 
     Some(turn)
 }
 
-fn read(dir:&Path,id: &str, input: &Value, realtime: bool, result: &mut Collection) -> Result<()> {
-    ensure!(!id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-            "Antigravity 会话 ID 无效");
-    let file = transcript(dir,id, input)?;
-    if !file.try_exists()? && input.is_null() {
-        return Ok(());
+fn read(session: &Session<'_>, input: &Value, summaries: Option<&Summaries>, result: &mut Collection) -> Result<()> {
+    let id = session.id;
+    let (mut steps, _) = read_steps(BufReader::new(fs::File::open(&session.file)?), false)?;
+    let summary = summaries.map(|s| s.lookup(id)).transpose()?.unwrap_or_default();
+    let history = summary.source(session, &Value::Null);
+    let current = summary.source(session, input);
+    enrich(&session.dir, id, &mut steps)?;
+    let mut start = 0;
+    for i in 1..=steps.len() {
+        let latest = i == steps.len();
+        if latest || steps[i].kind == "USER_INPUT" {
+            // 当前回调的工作区与终止原因只能用于最后一轮。
+            let (source, metadata) = if latest { (&current, input) } else { (&history, &Value::Null) };
+            if let Some(item) = turn(id, &steps[start..i], source, metadata, latest) {
+                result.turns.push(item);
+            }
+            start = i;
+        }
     }
-    let mut steps = load_steps(&file)?;
-    let src = source(dir,id, input)?;
-    if realtime {
-        pulses(id, input, &steps, &src, result);
+    Ok(())
+}
+
+pub fn collect(db: &Connection, session: &Session<'_>, input: &Value, event: &str) -> Result<Collection> {
+    ensure!(matches!(event, "PostInvocation" | "Stop"), "不支持的 Antigravity 事件");
+    let mut result = Collection::default();
+    if event == "PostInvocation" {
+        let (steps, cursor) = Cursor::read(db, &session.file)?;
+        result.agy_cursor = cursor;
+        if !steps.is_empty() {
+            let summary = Summaries::open(&session.dir)?.map(|s| s.lookup(session.id)).transpose()?.unwrap_or_default();
+            pulses(session.id, input, &steps, &summary.source(session, input), &mut result);
+        }
     } else {
-        enrich(dir,id, &mut steps)?;
-        let mut start = 0;
-        for i in 1..=steps.len() {
-            if i == steps.len() || steps[i].kind == "USER_INPUT" {
-                // 回调中的工作区只表明当前回合的来源。历史回合只由主动扫描读取。
-                if (input.is_null() || i == steps.len())
-                    && let Some(item) = turn(id, &steps[start..i], &src, input, i == steps.len())
-                {
-                    result.turns.push(item);
-                }
-                start = i;
+        read(session, input, Summaries::open(&session.dir)?.as_ref(), &mut result)?;
+    }
+    Ok(result)
+}
+
+fn scan_root(product: Product, dir: &Path, result: &mut Collection) -> Result<()> {
+    let brain = dir.join("brain");
+    if brain.try_exists()? {
+        let summaries = Summaries::open(dir)?;
+        for item in fs::read_dir(brain)? {
+            let item = item?;
+            let id = item.file_name();
+            let Some(id) = id.to_str() else { continue };
+            if item.file_type()?.is_dir() && uuid::Uuid::parse_str(id).is_ok()
+                && let Some(file) = transcript(&item.path(), None)?
+            {
+                let session = Session { product, dir: dir.to_owned(), id, file };
+                read(&session, &Value::Null, summaries.as_ref(), result)
+                    .with_context(|| format!("读取 {} 会话 {id} 失败", product.harness))?;
             }
         }
     }
     Ok(())
 }
 
-pub fn collect(input: &Value, event: &str) -> Result<Collection> {
-    ensure!(matches!(event, "PostInvocation" | "Stop"), "不支持的 Antigravity 事件");
-    let id = input["conversationId"].as_str().context("缺少 Antigravity 会话 ID")?;
+pub fn scan(target: &str, path: Option<&Path>) -> Result<Collection> {
     let mut result = Collection::default();
-    read(&root(),id, input, event == "PostInvocation", &mut result)?;
-    Ok(result)
-}
-
-pub fn scan(path:Option<&Path>) -> Result<Collection> {
-    let mut result = Collection::default();
-    let dir=path.map(Path::to_owned).unwrap_or_else(root);
-    let dir=if dir.ends_with("brain") {dir.parent().context("工作目录无效")?} else {&dir};
-    let brain = dir.join("brain");
-    if brain.try_exists()? {
-        for item in fs::read_dir(brain)? {
-            let item = item?;
-            let id = item.file_name();
-            let Some(id) = id.to_str() else { continue };
-            if item.file_type()?.is_dir() && uuid::Uuid::parse_str(id).is_ok() {
-                read(dir,id, &Value::Null, false, &mut result)?;
+    if let Some(dir) = path {
+        let dir = if dir.ends_with("brain") { dir.parent().context("工作目录无效")? } else { dir };
+        let desktop = target == DESKTOP.harness || (target == "antigravity"
+            && dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case(DESKTOP.folder)));
+        scan_root(if desktop { DESKTOP } else { CLI }, dir, &mut result)?;
+    } else {
+        for product in PRODUCTS {
+            if matches!(target, "all" | "antigravity") || target == product.harness {
+                scan_root(product, &product.root(), &mut result)?;
             }
         }
     }

@@ -26,7 +26,7 @@ body { margin: 0; font-size: 14px; }
   border-bottom: 1px solid var(--color-kumo-line);
   background: var(--color-kumo-base);
 }
-.toolbar, .brand, .controls, .heading, .panel-title, .share, .privacy, .bulk, .alias, .event, .pref-row {
+.toolbar, .brand, .controls, .heading, .panel-title, .share, .privacy, .bulk, .alias, .pref-row {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -145,7 +145,7 @@ h2 { font-size: 15px; }
   height: 44px;
   font-size: 13px;
 }
-.hooks li + li, .events li + li { border-top: 1px solid var(--color-kumo-hairline); }
+.hooks li + li { border-top: 1px solid var(--color-kumo-hairline); }
 .search { width: 290px; }
 .privacy { font-size: 13px; }
 .permissions { min-height: 56px; height: auto; flex-wrap: wrap; padding-block: 10px; }
@@ -190,10 +190,26 @@ h2 { font-size: 15px; }
 .release-notes { max-height: 30vh; padding: 12px; white-space: pre-wrap; overflow: auto; background: var(--color-kumo-tint); border-radius: 8px; }
 .login-wait { display: grid; gap: 18px; padding-block: 22px; justify-items: center; }
 .path p { margin-top: 4px; }
-.event { justify-content: space-between; font-size: 13px; }
-.event span { margin-left: auto; }
-.events li { padding-block: 12px; }
-.events p { margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
+.events .activity-time { width: 116px; }
+.events .activity-kind { width: 80px; }
+.events .activity-count { width: 72px; }
+.events .activity-result { width: 120px; }
+.events :is(th, td) { padding: 10px 6px; font-size: 13px; vertical-align: middle; line-height: 1.45; }
+.events :is(th, td):first-child { padding-left: 0; }
+.events :is(th, td):last-child { padding-right: 0; }
+.events :is(th, td):nth-child(n+4) { text-align: right; }
+.events th { color: var(--text-color-kumo-subtle); font-weight: 500; font-size: 12px; }
+.events th:last-child { padding-right: 8px; }
+.events time, .events small { white-space: nowrap; }
+.events small { color: var(--text-color-kumo-subtle); font-size: 12px; display: block; }
+.events strong { font-weight: 600; }
+.events tbody + tbody { border-top: 1px solid var(--color-kumo-hairline); }
+.events .activity-source { display: flex; flex-wrap: wrap; gap: 1px 8px; align-items: baseline; overflow-wrap: anywhere; }
+.events .activity-source + .activity-source { margin-top: 5px; }
+.events .activity-source small { white-space: normal; }
+.activity-status { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+.events .activity-error { background: transparent; }
+.events .activity-error td { padding-top: 0; font-size: 12px; overflow-wrap: anywhere; }
 .placeholder {
   display: grid;
   place-items: center;

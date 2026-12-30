@@ -160,7 +160,7 @@ fn report(result:Result<()>) {
         let detail=e.to_string();
         eprintln!("{detail}");
         if let Ok(db)=storage::open()
-            && let Err(log_err)=storage::log(&db,"background",0,0,0,Some(&detail)) {
+            && let Err(log_err)=storage::log(&db,"background",0,0,0,Some(&detail),[]) {
             eprintln!("{log_err}");
         }
     }

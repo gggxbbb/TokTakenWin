@@ -10,27 +10,40 @@ use walkdir::WalkDir;
 
 fn hook(host:&str,event:&str) -> Result<()> {
     let db = &mut storage::open()?;
+    let mut origin = storage::Origin {
+        harness: if host == "antigravity-cli" { "antigravity" } else { host }.to_owned(),
+        event: Some(event.to_owned()),
+    };
     let mut record = || -> Result<usize> {
         let input: Value = serde_json::from_reader(io::stdin().lock()).context("钩子输入无效")?;
         let batch = match host {
             "codex" => codex::collect(&input,event),
-            "antigravity-cli" => agy::collect(&input,event),
+            "antigravity-cli" => {
+                let session = agy::resolve(&input)?;
+                origin.harness = session.product.harness.to_owned();
+                agy::collect(db, &session, &input, event)
+            }
             "claude-code" => claude::collect(&input,event),
             "pi" => pi::collect(&input,event),
             "opencode" => opencode::collect(&input,event),
             "openclaw" => openclaw::collect(&input,event),
             _ => bail!("未知钩子来源"),
         }?;
+        if let Some(harness) = batch.pulses.iter().chain(&batch.turns).next()
+            .and_then(|item| item["harness"].as_str())
+        {
+            origin.harness = harness.to_owned();
+        }
         let key = storage::identity(db,None)?;
-        storage::insert(db,&key,batch)
+        storage::insert(db,&key,batch,Some(event))
     };
     match record() {
         Ok(n) => {
-            if n>0 || crate::profiles::options(db)?.1 {storage::log(db,"hook",n,0,0,None)?;}
+            if n>0 || crate::profiles::options(db)?.1 {storage::log(db,"hook",n,0,0,None,[&origin])?;}
             resident::wake()?;
         }
         Err(err) => {
-            storage::log(db,"hook",0,0,0,Some(&format!("{host} · {event} · {err}")))?;
+            storage::log(db,"hook",0,0,0,Some(&err.to_string()),[&origin])?;
             return Err(err);
         }
     }
@@ -42,15 +55,20 @@ fn hook(host:&str,event:&str) -> Result<()> {
     Ok(())
 }
 
-const SCAN_VERSION:i64=2;
+const CODEX_INDEX_VERSION:i64=2;
+const SCAN_VERSION:i64=3;
+
+fn index_version(db:&Connection)->Result<i64>{
+    if !db.table_exists(None,"scanner")? {return Ok(0)}
+    Ok(db.query_row("SELECT COALESCE(MAX(version),0) FROM scanner",[],|row|row.get(0))?)
+}
 
 pub fn needs_index(db:&Connection)->Result<bool>{
-    if !db.table_exists(None,"scanner")? {return Ok(true)}
-    Ok(!db.prepare("SELECT 1 FROM scanner WHERE version=?")?.exists([SCAN_VERSION])?)
+    Ok(index_version(db)? < SCAN_VERSION)
 }
 
 fn changed(db:&Connection,custom:Option<&std::path::Path>,full:bool) -> Result<Vec<(PathBuf,String,i64,i64)>> {
-    let last:HashMap<String,(i64,i64)> = if full || needs_index(db)? {
+    let last:HashMap<String,(i64,i64)> = if full || index_version(db)? < CODEX_INDEX_VERSION {
         HashMap::new()
     } else {
         db.prepare("SELECT path,size,mtime FROM scanned")?
@@ -136,7 +154,7 @@ pub fn scan_with(config:&History,sync:bool) -> Result<Value> {
     lock.try_lock().context("已有历史扫描正在进行")?;
     let key = storage::identity(&db,None)?;
     let checkpoint=selected("codex") && !config.dry_run && since.is_none() && config.session.is_none() && dir.is_none();
-    if checkpoint && needs_index(&db)? {
+    if checkpoint && index_version(&db)? < CODEX_INDEX_VERSION {
         db.execute_batch("CREATE TABLE IF NOT EXISTS scanned(path TEXT PRIMARY KEY,size INTEGER,mtime INTEGER);
             CREATE TABLE IF NOT EXISTS scanner(version INTEGER NOT NULL);
             DELETE FROM scanned;")?;
@@ -163,7 +181,7 @@ pub fn scan_with(config:&History,sync:bool) -> Result<Value> {
                 }
             }
         }
-        if !config.dry_run {added+=storage::insert(db,&key,data)?;}
+        if !config.dry_run {added+=storage::insert(db,&key,data,None)?;}
         Ok(())
     };
     for part in files.chunks(4*concurrent) {
@@ -176,16 +194,20 @@ pub fn scan_with(config:&History,sync:bool) -> Result<Value> {
             }
         }
     }
+    if matches!(target,"all"|"antigravity"|"antigravity-app"|"antigravity-cli") {
+        take(&mut db, agy::scan(target,dir)?)?;
+    }
     type Adapter=fn(Option<&std::path::Path>)->Result<Collection>;
-    let adapters:[(&str,Adapter);6]=[("antigravity-cli",agy::scan),("opencode",opencode::scan),
+    let adapters:[(&str,Adapter);5]=[("opencode",opencode::scan),
         ("deepseek-harness",deepseek::scan),("claude-code",claude::scan),("pi",pi::scan),("openclaw",openclaw::scan)];
     for (host,adapter) in adapters {
         if selected(host) {take(&mut db,adapter(dir).with_context(||format!("无法读取 {host} 历史记录"))?)?;}
     }
     if checkpoint {
+        let version = if target == "all" { SCAN_VERSION } else { index_version(&db)?.max(CODEX_INDEX_VERSION) };
         let tx=db.transaction()?;
         tx.execute("DELETE FROM scanner",[])?;
-        tx.execute("INSERT INTO scanner(version) VALUES(?)",[SCAN_VERSION])?;
+        tx.execute("INSERT INTO scanner(version) VALUES(?)",[version])?;
         tx.commit()?;
     }
     drop(lock);

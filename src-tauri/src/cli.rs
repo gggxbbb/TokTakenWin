@@ -9,7 +9,9 @@ const DEFAULT_API:&str="https://token.nullatom.com";
 pub fn harness(name:&str)->Result<&'static str>{
     match name.trim().to_ascii_lowercase().as_str(){
         ""|"all"=>Ok("all"),
-        "agy"|"antigravity"|"antigravity-cli"=>Ok("antigravity-cli"),
+        "agy"|"antigravity"=>Ok("antigravity"),
+        "antigravity-app"=>Ok("antigravity-app"),
+        "antigravity-cli"=>Ok("antigravity-cli"),
         "claude"|"claude-code"=>Ok("claude-code"),
         "deepseek"|"deepseek-harness"|"dsh"=>Ok("deepseek-harness"),
         "codex"|"codex-app"|"codex-cli"=>Ok("codex"),
@@ -213,7 +215,11 @@ fn hooks(action:&str,args:Hooks,desktop:bool)->Result<Value>{
     if desktop && let Some(path)=&args.dir {
         ensure!(path.is_absolute() && path.is_dir(),"请选择应用现有配置目录的完整路径");
     }
-    let mut result=integration::change(harness(&args.harness)?,action,args.dir.as_deref(),args.force)?;
+    let host = match harness(&args.harness)? {
+        "antigravity" | "antigravity-app" => "antigravity-cli",
+        name => name,
+    };
+    let mut result=integration::change(host,action,args.dir.as_deref(),args.force)?;
     if args.verbose {result["directory"]=json!(integration::root());}
     Ok(result)
 }
@@ -248,7 +254,7 @@ fn action(cmd:Action,desktop:bool)->Result<Value>{
             }
             Ok(json!({"connected":true}))
         },
-        Action::List=>Ok(json!({"realtime":integration::HOSTS,"historyOnly":["deepseek-harness"],
+        Action::List=>Ok(json!({"realtime":integration::HOSTS.iter().copied().chain(["antigravity-app"]).collect::<Vec<_>>(),"historyOnly":["deepseek-harness"],
             "hooks":integration::status()?})),
         Action::Config{action}=>settings(action.unwrap_or(Config::Show)),
         Action::Upstream{action}=>upstream(action.unwrap_or(Upstream::List)),
