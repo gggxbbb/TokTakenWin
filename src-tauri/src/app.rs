@@ -228,8 +228,6 @@ async fn import_device() -> Reply<()> {
     }).await
 }
 #[tauri::command]
-async fn disconnect() -> Reply<()> { blocking(||storage::configure(None,None)).await }
-#[tauri::command]
 async fn rename_project(id:String,alias:String) -> Reply<()> {
     blocking(move||storage::rename(id,alias)).await
 }
@@ -304,7 +302,7 @@ fn desktop(silent:bool) -> Result<()> {
     let builder=tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![snapshot,projects,sync,install,connect,import_device,
-            disconnect,rename_project,save_project,set_all,settings,autostart,login,login_poll,login_cancel,
+            rename_project,save_project,set_all,settings,autostart,login,login_poll,login_cancel,
             check_update,apply_update,manage,stop_default]);
     resident::run(builder,silent)
 }

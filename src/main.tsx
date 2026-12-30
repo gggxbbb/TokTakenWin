@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -17,7 +17,7 @@ import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import {
   ArrowsClockwiseIcon, ChartBarIcon, ClockCounterClockwiseIcon, DiceFiveIcon,
-  CloudIcon, GearIcon, MinusIcon, PencilSimpleIcon, PlugsConnectedIcon, ShieldCheckIcon,
+  GearIcon, MinusIcon, PencilSimpleIcon, PlugsConnectedIcon, ShieldCheckIcon,
   CopySimpleIcon, SignInIcon, SquareIcon, XIcon,
 } from "@phosphor-icons/react";
 import * as echarts from "echarts/core";
@@ -348,9 +348,8 @@ function ActivityLog({ data }: { data: Snapshot }) {
   </LayerDialog.Root>;
 }
 
-function Device({ host, reload }: { host: string; reload: () => void }) {
+function LoginButton({ reload }: { reload: () => void }) {
   const [open, setOpen] = useState(false);
-  const [disconnecting, setDisconnecting] = useState(false);
   const [method, setMethod] = useState("login");
   const [session, setSession] = useState("");
   const [endpoint, setEndpoint] = useState(defaultEndpoint);
@@ -397,7 +396,7 @@ function Device({ host, reload }: { host: string; reload: () => void }) {
       setPending("");
     }
   }
-  async function connect(command: "login" | "connect" | "import_device" | "disconnect") {
+  async function connect(command: "login" | "connect" | "import_device") {
     setPending(command);
     setError("");
     try {
@@ -425,59 +424,49 @@ function Device({ host, reload }: { host: string; reload: () => void }) {
     setEndpoint(defaultEndpoint);
     setSession("");
     setMethod("login");
-    setDisconnecting(false);
     setError("");
     setOpen(value);
   }}>
-    <LayerDialog.Trigger render={<Button icon={host ? CloudIcon : SignInIcon} variant="secondary">{host ? "同步设置" : "登录"}</Button>} />
+    <LayerDialog.Trigger render={<Button icon={SignInIcon} variant="secondary">登录</Button>} />
     <LayerDialog.Content size="sm" closeLabel="关闭">
-      <LayerDialog.Title>{disconnecting ? "确认断开设备？" : host ? "同步设置" : "登录 TokTaken"}</LayerDialog.Title>
+      <LayerDialog.Title>登录 TokTaken</LayerDialog.Title>
       <LayerDialog.Description>
-        {host ? "当前服务 · " + host : "本地统计可离线使用。连接服务后，在项目管理中授权同步。"}
+        本地统计可离线使用。连接服务后，在项目管理中授权同步。
       </LayerDialog.Description>
       <LayerDialog.Body>
         <div className="form">
-          {host
-            ? <p>{disconnecting
-              ? "断开后会停止向此服务上传并清除该设备的项目授权。本地项目和用量统计都会保留。"
-              : "仅同步已授权项目的用量。服务端使用随机项目编号，项目路径、名称和别名保留在本机。"}</p>
-            : session ? <div className="login-wait" role="status">
-              <Loader aria-label="等待登录" />
-              <strong>请在系统浏览器中确认登录</strong>
-              <Button variant="secondary" size="sm" disabled={cancelling} loading={cancelling}
-                onClick={() => cancelLogin(false)}>取消登录</Button>
-            </div> : <>
-              <Tabs aria-label="登录方式" tabs={[
-                { value: "login", label: "浏览器登录", disabled: !!pending },
-                { value: "connect", label: "设备密钥", disabled: !!pending },
-              ]} value={method} onValueChange={value => {
-                setError("");
-                setCredential("");
-                setMethod(value);
-              }} />
-              <form id="device" className="form" onSubmit={event => {
-                event.preventDefault();
-                if (!pending) void connect(method === "login" ? "login" : "connect");
-              }}>
-                <Input label="服务地址" type="url" required disabled={!!pending} value={endpoint} onChange={e => setEndpoint(e.target.value)} />
-                {method === "connect" &&
-                  <Input label="设备密钥" type="password" autoComplete="off" required disabled={!!pending} value={credential} onChange={e => setCredential(e.target.value)} />}
-              </form>
-              <Button variant="secondary" onClick={() => connect("import_device")} disabled={!!pending} loading={pending === "import_device"}>从本机 TokTaken 导入设备</Button>
-            </>}
+          {session ? <div className="login-wait" role="status">
+            <Loader aria-label="等待登录" />
+            <strong>请在系统浏览器中确认登录</strong>
+            <Button variant="secondary" size="sm" disabled={cancelling} loading={cancelling}
+              onClick={() => cancelLogin(false)}>取消登录</Button>
+          </div> : <>
+            <Tabs aria-label="登录方式" tabs={[
+              { value: "login", label: "浏览器登录", disabled: !!pending },
+              { value: "connect", label: "设备密钥", disabled: !!pending },
+            ]} value={method} onValueChange={value => {
+              setError("");
+              setCredential("");
+              setMethod(value);
+            }} />
+            <form id="device" className="form" onSubmit={event => {
+              event.preventDefault();
+              if (!pending) void connect(method === "login" ? "login" : "connect");
+            }}>
+              <Input label="服务地址" type="url" required disabled={!!pending} value={endpoint} onChange={e => setEndpoint(e.target.value)} />
+              {method === "connect" &&
+                <Input label="设备密钥" type="password" autoComplete="off" required disabled={!!pending} value={credential} onChange={e => setCredential(e.target.value)} />}
+            </form>
+            <Button variant="secondary" onClick={() => connect("import_device")} disabled={!!pending} loading={pending === "import_device"}>从本机 TokTaken 导入设备</Button>
+          </>}
           <ErrorMessage error={error} />
         </div>
       </LayerDialog.Body>
-      {!session && <LayerDialog.Actions dismissLabel={host && !disconnecting ? "关闭" : "取消"}>
-        {host
-          ? <LayerDialog.Action variant="destructive" disabled={!!pending} loading={!!pending}
-              onClick={() => disconnecting ? connect("disconnect") : setDisconnecting(true)}>
-              {disconnecting ? "确认断开" : "断开设备"}
-            </LayerDialog.Action>
-          : <LayerDialog.Action type="submit" form="device" loading={pending === method}
-              disabled={!!pending || !endpoint.trim() || (method === "connect" && !credential.trim())}>
-              {method === "login" ? "在浏览器中登录" : "连接设备"}
-            </LayerDialog.Action>}
+      {!session && <LayerDialog.Actions dismissLabel="取消">
+        <LayerDialog.Action type="submit" form="device" loading={pending === method}
+          disabled={!!pending || !endpoint.trim() || (method === "connect" && !credential.trim())}>
+          {method === "login" ? "在浏览器中登录" : "连接设备"}
+        </LayerDialog.Action>
       </LayerDialog.Actions>}
     </LayerDialog.Content>
   </LayerDialog.Root>;
@@ -598,6 +587,8 @@ function Projects({ targets, revision, reload }: { targets: Target[]; revision: 
   useEffect(() => setEdit(undefined), [target?.binding]);
   const { data, error } = usePoll(() => invoke<Project[]>("projects", { target: name }), target?.binding ?? "projects", revision);
   const search = query.trim().toLowerCase();
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { list.current?.scrollTo(0, 0); }, [search, target?.binding]);
   const rows = data?.filter(p => p.path.toLowerCase().includes(search) || p.alias.toLowerCase().includes(search));
   return <>
     <div className="heading">
@@ -607,31 +598,33 @@ function Projects({ targets, revision, reload }: { targets: Target[]; revision: 
       <Input type="search" aria-label="搜索项目" placeholder="搜索项目名称、路径或别名" value={query} onChange={e => setQuery(e.target.value)} className="search" />
     </div>
     <ErrorMessage error={error} />
-    <LayerCard className="panel">
+    <LayerCard className="panel project-panel">
       <div className="panel-title permissions">
         <div className="privacy"><ShieldCheckIcon size={17} />{target ? target.host : "登录后可授权项目同步"}</div>
         {data && target && <Permissions key={target.binding} target={target} projects={data} reload={reload} />}
       </div>
-      <Table className="projects" aria-label="项目同步授权">
-        <Table.Header><Table.Row>
-          <Table.Head>本地别名与项目路径</Table.Head><Table.Head>总 Token</Table.Head>
-          <Table.Head>回合</Table.Head><Table.Head>同步权限</Table.Head><Table.Head>操作</Table.Head>
-        </Table.Row></Table.Header>
-        <Table.Body>{rows?.map(p => <Table.Row key={p.id}>
-          <Table.Cell>
-            <div className="alias"><strong>{p.alias}</strong>
-              <Button title="编辑别名" shape="square" size="sm" icon={PencilSimpleIcon} variant="ghost" onClick={() => setEdit({ project: p, action: "alias" })} />
-            </div>
-            <div className="project-path" title={p.path}>{p.path}</div>
-          </Table.Cell>
-          <Table.Cell title={integer.format(p.tokens)}>{short(p.tokens)}</Table.Cell><Table.Cell>{integer.format(p.turns)}</Table.Cell>
-          <Table.Cell><Badge appearance="dot" variant={p.allowed ? "success" : "neutral"}>{p.allowed ? "已授权" : "仅本机"}</Badge></Table.Cell>
-          <Table.Cell><Button variant="secondary" size="sm" disabled={!target}
-            onClick={() => setEdit({ project: p, action: p.allowed ? "revoke" : "allow" })}>{p.allowed ? "撤销授权" : "授权同步"}</Button></Table.Cell>
-        </Table.Row>)}</Table.Body>
-      </Table>
-      {!data && !error && <Loading />}
-      {rows?.length === 0 && <div className="placeholder">{search ? "没有匹配的项目" : "暂无本地项目记录"}</div>}
+      <div className="project-list" ref={list} role="region" aria-label="项目列表" tabIndex={0}>
+        <Table layout="fixed" className="projects" aria-label="项目同步授权">
+          <Table.Header sticky><Table.Row>
+            <Table.Head>本地别名与项目路径</Table.Head><Table.Head>总 Token</Table.Head>
+            <Table.Head>回合</Table.Head><Table.Head>同步权限</Table.Head><Table.Head>操作</Table.Head>
+          </Table.Row></Table.Header>
+          <Table.Body>{rows?.map(p => <Table.Row key={p.id}>
+            <Table.Cell>
+              <div className="alias"><strong>{p.alias}</strong>
+                <Button title="编辑别名" shape="square" size="sm" icon={PencilSimpleIcon} variant="ghost" onClick={() => setEdit({ project: p, action: "alias" })} />
+              </div>
+              <div className="project-path" title={p.path}>{p.path}</div>
+            </Table.Cell>
+            <Table.Cell title={integer.format(p.tokens)}>{short(p.tokens)}</Table.Cell><Table.Cell>{integer.format(p.turns)}</Table.Cell>
+            <Table.Cell><Badge appearance="dot" variant={p.allowed ? "success" : "neutral"}>{p.allowed ? "已授权" : "仅本机"}</Badge></Table.Cell>
+            <Table.Cell><Button variant="secondary" size="sm" disabled={!target}
+              onClick={() => setEdit({ project: p, action: p.allowed ? "revoke" : "allow" })}>{p.allowed ? "撤销授权" : "授权同步"}</Button></Table.Cell>
+          </Table.Row>)}</Table.Body>
+        </Table>
+        {!data && !error && <Loading />}
+        {rows?.length === 0 && <div className="placeholder">{search ? "没有匹配的项目" : "暂无本地项目记录"}</div>}
+      </div>
     </LayerCard>
     {edit && <ProjectDialog edit={edit} target={target} close={() => setEdit(undefined)} reload={reload} />}
   </>;
@@ -689,7 +682,7 @@ function App() {
             </Badge>
           </span>
           <ActivityLog data={data} />
-          <Device host={data.host} reload={reload} />
+          {!data.host && <LoginButton reload={reload} />}
         </>}
         <Preferences />
         <Button variant="primary" disabled={!data || !!busy} loading={busy === "sync"} icon={ArrowsClockwiseIcon} onClick={() => run("sync")}>
