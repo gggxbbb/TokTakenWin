@@ -45,10 +45,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: 生成安装程序
-        run: |
-          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
-          if (Test-Path -LiteralPath $nsis) { ./tools/Build-Installer.ps1 -MakeNsis $nsis }
-          else { ./tools/Build-Installer.ps1 }
+        run: ./tools/Build-Installer.ps1
       - name: 使用仓库私钥签名
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}

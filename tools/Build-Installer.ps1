@@ -11,11 +11,18 @@ if (!$MakeNsis) {
     $MakeNsis = Join-Path $base 'nsis-3.13/Bin/makensis.exe'
     $zip = Join-Path $base 'nsis-3.13.zip'
     New-Item -ItemType Directory -Force -Path $base | Out-Null
-    if (!(Test-Path -LiteralPath $zip)) {
-        Invoke-WebRequest 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip' -OutFile $zip
-    }
-    if ((Get-FileHash -LiteralPath $zip).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
-        throw 'NSIS 3.13 工具包完整性验证失败'
+    $digest = 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8'
+    if (Test-Path -LiteralPath $zip) {
+        if ((Get-FileHash -LiteralPath $zip).Hash -ne $digest) { throw '本地 NSIS 3.13 工具包完整性验证失败' }
+    } else {
+        $download = Join-Path $base ([IO.Path]::GetRandomFileName())
+        try {
+            Invoke-WebRequest 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $download
+            if ((Get-FileHash -LiteralPath $download).Hash -ne $digest) { throw 'NSIS 3.13 工具包完整性验证失败' }
+            Move-Item -LiteralPath $download -Destination $zip
+        } finally {
+            if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download }
+        }
     }
     Expand-Archive -LiteralPath $zip -DestinationPath $base -Force
 }
