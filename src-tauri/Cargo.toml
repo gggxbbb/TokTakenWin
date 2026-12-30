@@ -1,0 +1,61 @@
+[package]
+name = "toktaken-win"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.89"
+default-run = "TokTakenWin"
+publish = false
+
+[[bin]]
+name = "TokTakenWin"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+ico = "0.4"
+
+[dependencies]
+tauri = { version = "2", features = ["custom-protocol","tray-icon"] }
+tauri-plugin-updater = "2"
+winreg = "0.56"
+base64 = "0.22"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version="1", features=["preserve_order"] }
+chrono = { version = "0.4", features = ["serde"] }
+zstd = "0.13"
+rusqlite = { version = "0.37", features = ["bundled"] }
+prost = "0.14"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking","json","native-tls","http2","gzip"] }
+reqwest-websocket = "0.5.1"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["time"] }
+governor = { version = "0.10", default-features = false, features = ["std"] }
+walkdir = "2"
+rayon = "1"
+toml_edit = "0.23"
+tempfile = "3"
+windows-sys = { version="0.61", features=["Win32_Foundation","Win32_Security","Win32_Security_Cryptography","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_Threading"] }
+getrandom = "0.3"
+flate2 = "1"
+clap = { version = "4", features = ["derive"] }
+humantime = "2"
+json5 = "1"
+jsonc-parser = { version="0.35", features=["cst"] }
+
+[dev-dependencies]
+minisign-verify = "0.2.5"
+windows-sys = { version="0.61", features=["Win32_Storage_FileSystem"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+opt-level = 2
+incremental = true

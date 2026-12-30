@@ -1,0 +1,31 @@
+{
+  "name": "toktaken-win",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build:web": "tsc --noEmit && vite build",
+    "build": "npm run build:web && cargo build --locked --release --manifest-path src-tauri/Cargo.toml",
+    "installer": "npm run build && pwsh -NoProfile -File tools/Build-Installer.ps1",
+    "check": "tsc --noEmit && cargo check --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@cloudflare/kumo": "2.22.0",
+    "@phosphor-icons/react": "^2.1.10",
+    "@tauri-apps/api": "^2",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "zod": "^4",
+    "echarts": "^6"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1",
+    "@tailwindcss/vite": "^4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "tailwindcss": "^4",
+    "typescript": "^6",
+    "vite": "^8"
+  }
+}

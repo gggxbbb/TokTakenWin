@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TokTakenWin",
+  "version": "1.0.0",
+  "identifier": "io.github.gggxbbb.toktakenwin",
+  "build": {"frontendDist":"../dist","beforeBuildCommand":"npm run build:web"},
+  "app": {
+    "windows": [{"label":"main","create":false,"title":"TokTakenWin","decorations":false,
+      "width":1100,"height":760,"minWidth":800,"minHeight":590,"center":true}],
+    "security": {"csp":"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; font-src 'self' data:"}
+  },
+  "plugins": {
+    "updater": {
+      "pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY3QjI4OTNDQTFFM0NBMzIKUldReXl1T2hQSW15OTdxTGRidGVpUHNpWmhXc3h5dHJwS2s5cHhnZzVRZmVLU3pCOGFueDNwQ04K",
+      "endpoints":["https://github.com/gggxbbb/TokTakenWin/releases/latest/download/latest.json"],
+      "windows":{"installMode":"quiet"}
+    }
+  },
+  "bundle": {"active":false,"icon":["icons/icon.ico"]}
+}

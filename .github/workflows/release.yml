@@ -1,0 +1,66 @@
+name: Windows release
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 发布当前版本到 GitHub Releases
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    if: github.repository == 'gggxbbb/TokTakenWin' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: 准备 Windows 构建环境
+        run: |
+          $scratch = Join-Path $PWD '.work/temp'
+          New-Item -Path $scratch -Force -ItemType Directory | Out-Null
+          "TEMP=$scratch" >> $env:GITHUB_ENV
+          "TMP=$scratch" >> $env:GITHUB_ENV
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust 安装失败' }
+          rustup default stable
+      - run: npm ci
+      - run: npm run build
+      - name: 生成安装程序
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS/makensis.exe'
+          if (Test-Path -LiteralPath $nsis) { ./tools/Build-Installer.ps1 -MakeNsis $nsis }
+          else { ./tools/Build-Installer.ps1 }
+      - name: 使用仓库私钥签名
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: ./tools/Sign-Update.ps1
+      - name: 校验安装包、签名和更新清单
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --bin TokTakenWin update::signed_installer -- --ignored
+      - name: 发布正式版
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $dir = 'src-tauri/target/release'
+          $file = "$dir/TokTakenWin-$version-x64-setup.exe"
+          gh release create "v$version" $file "$file.sig" "$dir/latest.json" --target $env:GITHUB_SHA --title "TokTakenWin $version" --notes-file RELEASE.md --latest
