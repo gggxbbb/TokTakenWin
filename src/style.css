@@ -13,11 +13,12 @@
   --inset: 20px;
 }
 
+html, body { overflow: hidden; }
 body { margin: 0; font-size: 14px; }
 #root {
   height: 100vh;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-columns: minmax(0, 1fr);
 }
 .toolbar {
@@ -51,10 +52,37 @@ body { margin: 0; font-size: 14px; }
 }
 .brand svg { color: var(--text-color-kumo-brand); }
 .controls { margin-left: auto; }
-.service { max-width: 16vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 6px; }
+.status-bar, .status-progress, .status-error {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.status-bar {
+  height: 34px;
+  padding-inline: var(--gutter) calc(var(--gutter) - 7px);
+  border-top: 1px solid var(--color-kumo-line);
+  background: var(--color-kumo-base);
+  font-size: 12px;
+  color: var(--text-color-kumo-subtle);
+  white-space: nowrap;
+  user-select: none;
+}
+.status-left { flex: 1; min-width: 0; }
+.status-progress > :first-child, .status-bar button svg { flex: none; width: 15px; height: 15px; }
+.status-bar button { height: 26px; font-size: inherit; padding-inline: 7px; gap: 6px; color: inherit; }
+.status-bar button:hover { color: var(--text-color-kumo-strong); }
+.status-bar .status-ok svg { color: var(--text-color-kumo-success); }
+.status-bar .status-attention, .status-error { color: var(--text-color-kumo-danger); }
+.status-divider { flex: none; width: 1px; height: 13px; background: var(--color-kumo-line); }
+.status-progress > span, .status-service > span { overflow: hidden; text-overflow: ellipsis; }
+.status-service > span { max-width: 20vw; }
+.error-details { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 46vh; overflow-y: auto; }
 main {
   display: grid;
   align-content: start;
+  grid-auto-rows: max-content;
+  min-height: 0;
   overflow-y: auto;
   gap: var(--space);
   padding-block: 20px 26px;
@@ -146,6 +174,29 @@ h2 { font-size: 15px; }
   font-size: 13px;
 }
 .hooks li + li { border-top: 1px solid var(--color-kumo-hairline); }
+.hook-tip, .trust-panel p, .welcome p {
+  color: var(--text-color-kumo-subtle);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.hook-tip { padding: 10px var(--inset) 14px; border-top: 1px solid var(--color-kumo-hairline); }
+.hook-tip button { margin-left: 4px; }
+.hook-error { color: var(--text-color-kumo-danger); white-space: normal; overflow-wrap: anywhere; max-width: 34vw; }
+.trust-events { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.trust-panel p + .trust-events { margin-top: 14px; }
+.trust-events li { display: flex; align-items: flex-start; flex-direction: column; gap: 6px; font-size: 13px; }
+.trust-events strong { font-weight: 500; }
+.welcome { padding: var(--inset); display: grid; gap: 16px; }
+.welcome-title, .welcome-actions { display: flex; align-items: center; gap: 10px; }
+.welcome-title h2 { font-size: 18px; }
+.welcome-title > svg { color: var(--text-color-kumo-brand); }
+.welcome-title > button { margin-left: auto; }
+.welcome-content { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.welcome-content > div + div { border-left: 1px solid var(--color-kumo-hairline); padding-left: 28px; }
+.welcome h3 { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+.projects-page { display: flex; flex-direction: column; min-height: 0; }
+.projects-page > :not(.project-panel) { flex-shrink: 0; }
+.projects-page .project-panel { flex: 1; }
 .search { width: 290px; }
 .privacy { font-size: 13px; }
 .permissions { min-height: 56px; height: auto; flex-wrap: wrap; padding-block: 10px; }
@@ -202,6 +253,7 @@ h2 { font-size: 15px; }
 .events th:last-child { padding-right: 8px; }
 .events time, .events small { white-space: nowrap; }
 .events small { color: var(--text-color-kumo-subtle); font-size: 12px; display: block; }
+.events td:nth-child(2) small { text-overflow: ellipsis; overflow: hidden; }
 .events strong { font-weight: 600; }
 .events tbody + tbody { border-top: 1px solid var(--color-kumo-hairline); }
 .events .activity-source { display: flex; flex-wrap: wrap; gap: 1px 8px; align-items: baseline; overflow-wrap: anywhere; }
@@ -224,7 +276,9 @@ h2 { font-size: 15px; }
   .toolbar { height: 52px; gap: 12px; }
   .window-buttons button { width: 40px; }
   .controls { gap: 6px; }
-  .service { max-width: 12vw; margin: 0; }
+  .status-bar { gap: 3px; }
+  .status-bar button { padding-inline: 5px; gap: 4px; }
+  .status-service > span { max-width: 15vw; }
   main { padding-block: 16px; }
   .brand { font-size: 17px; gap: 5px; }
   .metrics dd { font-size: 20px; }
@@ -233,10 +287,6 @@ h2 { font-size: 15px; }
   .panels { grid-template-columns: minmax(0, 1fr) 235px; }
   .panel th, .panel td { padding-inline: 6px; }
   .projects :is(th, td):first-child { width: 42%; }
-}
-
-@media (max-width: 1030px) {
-  .service { display: none; }
 }
 
 @media (max-width: 920px) {

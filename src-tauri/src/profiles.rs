@@ -5,8 +5,7 @@ use serde_json::{Value,json};
 
 pub const PRIMARY: &str = "default";
 
-pub fn migrate(db:&Connection) -> Result<()> {
-    let tx=db.unchecked_transaction()?;
+pub fn migrate(tx:&Connection) -> Result<()> {
     tx.execute_batch("
         CREATE TABLE IF NOT EXISTS options(
             k INTEGER PRIMARY KEY CHECK(k=1),paused INTEGER DEFAULT 0,debug INTEGER DEFAULT 0);
@@ -49,13 +48,8 @@ pub fn migrate(db:&Connection) -> Result<()> {
             INSERT INTO receipts(target,kind,record,status)
                 SELECT 'default','realtime',id,204 FROM live WHERE sent=1 AND EXISTS(SELECT 1 FROM targets);
             DELETE FROM secrets WHERE name='device';
-            UPDATE projects SET allowed=0;
-            UPDATE turns SET sent=0 WHERE sent=1;
-            UPDATE live SET sent=0 WHERE sent=1;
-            PRAGMA user_version=2;
         ")?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -69,15 +63,11 @@ pub fn get(db:&Connection,name:&str) -> Result<Option<Profile>> {
     }).transpose()
 }
 
-pub fn enabled(db:&Connection) -> Result<Vec<String>> {
-    Ok(db.prepare("SELECT name FROM targets WHERE enabled=1 AND (SELECT paused FROM options)=0 ORDER BY name")?
-        .query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
-}
-
 pub fn description(db:&Connection,name:&str) -> Result<Value> {
     let profile=get(db,name)?.context("同步服务不存在")?;
-    let (enabled,auto_allow,binding):(bool,bool,String)=db.query_row(
-        "SELECT enabled,auto_allow,binding FROM targets WHERE name=?",[name],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (enabled,auto_allow,binding,retry):(bool,bool,String,i64)=db.query_row(
+        "SELECT enabled,auto_allow,binding,retry_at FROM targets WHERE name=?",[name],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let (pending,live)=pending(db,name)?;
     let failures:usize=db.query_row("SELECT count(*) FROM receipts WHERE target=? AND error IS NOT NULL",
         [name],|r|r.get(0))?;
@@ -85,7 +75,7 @@ pub fn description(db:&Connection,name:&str) -> Result<Value> {
         [name],|r|r.get(0))?;
     Ok(json!({"name":name,"host":profile.host,"apiUrl":profile.endpoint,"enabled":enabled,
         "timeoutMs":profile.timeout,"autoAllow":auto_allow,"binding":binding,"pending":pending,
-        "livePending":live,"history":sent,"failed":failures}))
+        "livePending":live,"history":sent,"failed":failures,"retryAt":retry}))
 }
 
 pub fn list(db:&Connection) -> Result<Vec<Value>> {
@@ -106,11 +96,14 @@ pub fn update_options(paused:Option<bool>,debug:Option<bool>) -> Result<()> {
 }
 
 pub fn add(name:&str,device:Profile,identity:Option<Identity>,active:bool) -> Result<()> {
+    let _guard=storage::gate()?;
+    add_on(&mut storage::open()?,name,device,identity,active)
+}
+
+pub fn add_on(db:&mut Connection,name:&str,device:Profile,identity:Option<Identity>,active:bool) -> Result<()> {
     ensure!(!name.is_empty() && name.len()<=64 && name.bytes().all(|b|
         b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.')),"服务名称只能使用英文字母、数字、点、连字符和下划线");
     ensure!((1000..=120000).contains(&device.timeout),"请求超时范围为 1000 至 120000 毫秒");
-    let _guard=storage::gate()?;
-    let mut db=storage::open()?;
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure!(get(&tx,name)?.is_none(),"同名服务已经存在");
     storage::identity(&tx,identity)?;
@@ -133,8 +126,9 @@ pub fn edit(name:&str,endpoint:Option<String>,credential:Option<String>,active:O
     let profile=Profile::new(origin,credential.unwrap_or_else(||current.credential.clone()))?;
     if current.endpoint!=profile.endpoint || current.credential!=profile.credential {
         tx.execute("DELETE FROM receipts WHERE target=?",[name])?;
+        tx.execute("DELETE FROM releases WHERE target=?",[name])?;
         tx.execute("UPDATE access SET allowed=0,wire=lower(hex(randomblob(16))) WHERE target=?",[name])?;
-        tx.execute("UPDATE targets SET auto_allow=0,binding=lower(hex(randomblob(16))) WHERE name=?",[name])?;
+        tx.execute("UPDATE targets SET auto_allow=0,retry_at=0,binding=lower(hex(randomblob(16))) WHERE name=?",[name])?;
     }
     tx.execute("UPDATE targets SET device=?,enabled=coalesce(?,enabled),timeout_ms=? WHERE name=?",
         params![profile.pack()?,active,limit,name])?;
@@ -151,6 +145,10 @@ pub fn remove(name:&str) -> Result<()> {
 pub fn grant(name:&str,project:Option<&str>,allow:bool,binding:&str,remember:bool) -> Result<()> {
     let _guard=storage::gate()?;
     let mut db=storage::open()?;
+    grant_on(&mut db,name,project,allow,binding,remember)
+}
+
+pub fn grant_on(db:&mut Connection,name:&str,project:Option<&str>,allow:bool,binding:&str,remember:bool)->Result<()> {
     let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM targets WHERE name=? AND binding=?)",
         [name,binding],|r|r.get(0))?;
@@ -178,11 +176,11 @@ pub fn stop_default(name:&str,binding:&str)->Result<()> {
 
 pub fn pending(db:&Connection,name:&str) -> Result<(usize,usize)> {
     Ok(db.query_row("SELECT
-        (SELECT count(*) FROM turns t JOIN access a ON a.project=t.project
-            WHERE a.allowed=1 AND a.target=?1 AND NOT EXISTS(SELECT 1 FROM receipts r
+        (SELECT count(*) FROM eligible_history t
+            WHERE t.target=?1 AND NOT EXISTS(SELECT 1 FROM receipts r
                 WHERE r.target=?1 AND r.kind='history' AND r.record=t.id)),
         (SELECT count(*) FROM live t JOIN access a ON a.project=t.project
-            WHERE a.allowed=1 AND a.target=?1 AND t.ended>=unixepoch()-300
+            WHERE a.allowed=1 AND a.target=?1 AND t.project_conflict=0 AND t.ended BETWEEN unixepoch()-300 AND unixepoch()
             AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.target=?1 AND r.kind='realtime' AND r.record=t.id))",
         [name],|r|Ok((r.get(0)?,r.get(1)?)))?)
 }

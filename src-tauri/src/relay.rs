@@ -1,16 +1,15 @@
-use crate::client::Profile;
+use crate::{client::Profile,transport::{Ack,Failure}};
 use anyhow::{Context,Result,anyhow,bail,ensure};
 use futures_util::{SinkExt,TryStreamExt};
 use reqwest_websocket::{WebSocket,RequestBuilderExt,Message};
-use rusqlite::Connection;
 use serde_json::{Value,json};
-use std::{collections::{HashMap,HashSet},time::{Duration,Instant}};
+use std::time::{Duration,Instant};
 use tokio::time::timeout;
 
 // 每个设备独立复用一个上报连接，只有存在已授权数据时才建立连接。
 #[derive(Default)]
 pub struct Relay {
-    links:HashMap<String,Link>,
+    link:Option<Link>,
 }
 
 struct Link {
@@ -19,8 +18,6 @@ struct Link {
     last:Instant,
     history:governor::DefaultDirectRateLimiter,
 }
-
-type Ack=Result<(usize,u16)>;
 
 impl Link {
     async fn connect(p:&Profile)->Result<Self> {
@@ -33,11 +30,9 @@ impl Link {
             .header("x-toktaken-client-version",env!("CARGO_PKG_VERSION"))
             .upgrade().send().await.context("连接 TokTaken WebSocket 失败")?;
         let status=response.status().as_u16();
-        if status==429 {
-            let retry=response.headers().get("retry-after").and_then(|x|x.to_str().ok()?.parse::<u64>().ok()).unwrap_or(2);
-            bail!("HTTP 429 retry {}",retry.clamp(1,3600))
+        if status!=101 {
+            return Err(Failure::http(status,response.headers()).into());
         }
-        ensure!(status==101,"HTTP {status}");
         let ws=response.into_websocket().await.context("TokTaken WebSocket 握手失败")?;
         Ok(Self{ws,seq:0,last:Instant::now(),history:crate::sender::history_limiter()})
     }
@@ -67,9 +62,10 @@ impl Link {
         Ok(())
     }
 
-    async fn deliver(&mut self,batches:&[&[Value]],live:bool)->Result<Vec<Ack>> {
+    async fn deliver(&mut self,batches:&[&[Value]],live:bool,replies:&mut [Option<Ack>],
+        authorize:impl Fn(usize)->Result<()>)->Result<()> {
         let first=self.seq+1;
-        for rows in batches {
+        for (index,rows) in batches.iter().enumerate() {
             self.seq+=1;
             ensure!(!rows.is_empty() && (!live || rows.len()==1),"用量批次无效");
             let frame=if live {json!({"type":"realtime","seq":self.seq,"payload":rows[0]})}
@@ -79,9 +75,9 @@ impl Link {
             if !live {
                 self.history.until_ready().await;
             }
+            authorize(index)?;
             self.ws.send(Message::Text(text)).await.context("WebSocket 发送失败")?;
         }
-        let mut replies:Vec<Option<Ack>>=std::iter::repeat_with(||None).take(batches.len()).collect();
         for _ in batches {
             let msg=self.read().await?;
             let index=msg["seq"].as_u64().and_then(|seq|seq.checked_sub(first))
@@ -96,54 +92,45 @@ impl Link {
                     ensure!(accepted==size as u64,"实时回执请求数不一致");
                     Ok((0,0))
                 },
-                Some("turns_error"|"error")=>Err(match msg["code"].as_str(){
+                Some("turns_error"|"realtime_error"|"error")=>Err(match msg["code"].as_str(){
                     Some("E_RATE_LIMIT_EXCEEDED"|"E_TELEMETRY_RATE_LIMITED")=>{
-                        let delay=msg["retryAfterMs"].as_u64().unwrap_or(2000).div_ceil(1000).clamp(1,3600);
-                        anyhow!("HTTP 429 retry {delay}")
+                        Failure::response(429,msg["retryAfterMs"].as_u64().map(|ms|ms.div_ceil(1000))).into()
                     },
-                    Some("E_CLIENT_UPGRADE_REQUIRED")=>anyhow!("HTTP 426"),
-                    Some("E_VALIDATION_ERROR")=>anyhow!("HTTP 422"),
-                    _ if msg["authFailure"]==true=>anyhow!("HTTP 401"),
+                    Some("E_CLIENT_UPGRADE_REQUIRED")=>Failure::response(426,None).into(),
+                    Some("E_VALIDATION_ERROR")=>Failure::response(422,None).into(),
+                    _ if msg["authFailure"]==true=>Failure::response(401,None).into(),
                     _=>anyhow!("服务端拒绝了用量上报")
                 }),
                 _=>bail!("回执与上报类型不匹配"),
             };
             replies[index]=Some(receipt);
         }
-        replies.into_iter().map(|r|r.context("缺少用量回执")).collect()
+        Ok(())
     }
 }
 
 impl Relay {
-    pub fn maintain(&mut self,db:&Connection)->Result<()> {
-        if self.links.is_empty(){return Ok(())}
-        let enabled=db.prepare("SELECT binding FROM targets WHERE enabled=1 AND (SELECT paused FROM options)=0
-            AND EXISTS(SELECT 1 FROM access WHERE target=targets.name AND allowed=1)")?
-            .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
-        self.links.retain(|id,_|enabled.contains(id));
-        let idle=self.links.iter().filter(|(_,link)|link.last.elapsed()>=Duration::from_secs(30))
-            .map(|(key,_)|key.clone()).collect::<Vec<_>>();
-        for key in idle {
-            let mut link=self.links.remove(&key).context("服务连接已变更")?;
-            tauri::async_runtime::block_on(async {
-                timeout(Duration::from_secs(8),link.ping()).await.context("连接探测超时")?
-            })?;
-            self.links.insert(key,link);
-        }
-        Ok(())
-    }
-
-    pub fn dispatch(&mut self,key:&str,p:&Profile,batches:&[&[Value]],live:bool)->Result<Vec<Ack>>{
-        let previous=self.links.remove(key);
-        let (link,replies)=tauri::async_runtime::block_on(async {
+    pub fn dispatch(&mut self,p:&Profile,batches:&[&[Value]],live:bool,
+        authorize:impl Fn(usize)->Result<()>)->Vec<Ack>{
+        let previous=self.link.take();
+        let mut replies:Vec<Option<Ack>>=std::iter::repeat_with(||None).take(batches.len()).collect();
+        let result=tauri::async_runtime::block_on(async {
             timeout(Duration::from_millis(p.timeout),async {
+                authorize(0)?;
                 let mut link=match previous {Some(link)=>link,None=>Link::connect(p).await?};
-                let results=link.deliver(batches,live).await?;
-                Ok::<_,anyhow::Error>((link,results))
+                if link.last.elapsed()>=Duration::from_secs(30) {link.ping().await?;}
+                link.deliver(batches,live,&mut replies,authorize).await?;
+                Ok::<_,anyhow::Error>(link)
             }).await.context("等待 WebSocket 回执超时")?
-        })?;
-        if replies.iter().all(Result::is_ok){self.links.insert(key.to_owned(),link);}
-        Ok(replies)
+        });
+        let failure=match result {
+            Ok(link)=>{
+                if replies.iter().all(|r|r.as_ref().is_some_and(Result::is_ok)) { self.link=Some(link); }
+                Failure::local("缺少用量回执")
+            }
+            Err(err)=>Failure::classify(&err),
+        };
+        replies.into_iter().map(|r|r.unwrap_or_else(||Err(failure.into()))).collect()
     }
 }
 

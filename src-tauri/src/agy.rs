@@ -1,6 +1,6 @@
-use crate::opencode::{elapsed, iso, local_project, model_fields, open_db, timing};
+use crate::sources::{elapsed, iso, local_project, model_fields, open_db, timing};
 use crate::usage::Activity;
-use crate::{home, now, Collection};
+use crate::{home, Collection};
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use prost::Message;
@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use url::Url;
 
 mod cursor;
+#[cfg(test)]
+mod tests;
 pub use cursor::Cursor;
 
 #[derive(Clone, Copy)]
@@ -261,9 +263,9 @@ fn read_steps(mut reader: impl BufRead, incremental: bool) -> Result<(Vec<Step>,
         let step = match serde_json::from_slice::<Step>(&line) {
             Ok(step) => step,
             Err(e) if e.is_eof() && !line.ends_with(b"\n") => break,
-            Err(e) => return Err(e).context("无法读取 Antigravity 步骤"),
+            Err(e) => return Err(e).with_context(||format!("Antigravity 记录格式无效，字节位置 {}",consumed-bytes as u64)),
         };
-        if !incremental || step.kind == "PLANNER_RESPONSE" {
+        if !incremental || matches!(step.kind.as_str(), "USER_INPUT" | "PLANNER_RESPONSE") {
             steps.insert(step.step_index, step);
         }
     }
@@ -398,7 +400,7 @@ fn pulses(id: &str, input: &Value, steps: &[Step], src: &Source, out: &mut Colle
     for step in steps {
         let Some(mut item) = step.usage(true) else { continue };
         item["requestId"] = json!(format!("{id}:step:{}", step.step_index));
-        item["occurredAt"] = json!(iso(step.at()).unwrap_or_else(now));
+        item["occurredAt"] = json!(iso(step.at()));
         model_fields(&mut item, step.model(input), "", "", true);
         items.push(item);
     }
@@ -516,7 +518,8 @@ fn turn(id: &str, steps: &[Step], src: &Source, input: &Value, latest: bool) -> 
 
 fn read(session: &Session<'_>, input: &Value, summaries: Option<&Summaries>, result: &mut Collection) -> Result<()> {
     let id = session.id;
-    let (mut steps, _) = read_steps(BufReader::new(fs::File::open(&session.file)?), false)?;
+    let (mut steps, _) = read_steps(BufReader::new(fs::File::open(&session.file)?), false)
+        .with_context(||format!("读取 {} 失败",session.file.display()))?;
     let summary = summaries.map(|s| s.lookup(id)).transpose()?.unwrap_or_default();
     let history = summary.source(session, &Value::Null);
     let current = summary.source(session, input);
@@ -540,11 +543,17 @@ pub fn collect(db: &Connection, session: &Session<'_>, input: &Value, event: &st
     ensure!(matches!(event, "PostInvocation" | "Stop"), "不支持的 Antigravity 事件");
     let mut result = Collection::default();
     if event == "PostInvocation" {
-        let (steps, cursor) = Cursor::read(db, &session.file)?;
+        let (steps, cursor) = Cursor::read(db, &session.file)
+            .with_context(||format!("读取 {} 失败",session.file.display()))?;
         result.agy_cursor = cursor;
         if !steps.is_empty() {
             let summary = Summaries::open(&session.dir)?.map(|s| s.lookup(session.id)).transpose()?.unwrap_or_default();
-            pulses(session.id, input, &steps, &summary.source(session, input), &mut result);
+            let boundary = steps.iter().rposition(|step| step.kind == "USER_INPUT").unwrap_or(0);
+            let (previous,current) = steps.split_at(boundary);
+            if !previous.is_empty() {
+                pulses(session.id,&Value::Null,previous,&summary.source(session,&Value::Null),&mut result);
+            }
+            pulses(session.id,input,current,&summary.source(session,input),&mut result);
         }
     } else {
         read(session, input, Summaries::open(&session.dir)?.as_ref(), &mut result)?;
@@ -552,9 +561,18 @@ pub fn collect(db: &Connection, session: &Session<'_>, input: &Value, event: &st
     Ok(result)
 }
 
-fn scan_root(product: Product, dir: &Path, result: &mut Collection) -> Result<()> {
+fn scan_root(product: Product, dir: &Path, only: Option<&str>, result: &mut Collection) -> Result<()> {
     let brain = dir.join("brain");
     if brain.try_exists()? {
+        if let Some(id) = only {
+            if uuid::Uuid::parse_str(id).is_err() { return Ok(()); }
+            if let Some(file) = transcript(&brain.join(id),None)? {
+                let session = Session { product, dir:dir.to_owned(), id, file };
+                read(&session,&Value::Null,Summaries::open(dir)?.as_ref(),result)
+                    .with_context(||format!("读取 {} 会话 {id} 失败",product.harness))?;
+            }
+            return Ok(());
+        }
         let summaries = Summaries::open(dir)?;
         for item in fs::read_dir(brain)? {
             let item = item?;
@@ -572,17 +590,17 @@ fn scan_root(product: Product, dir: &Path, result: &mut Collection) -> Result<()
     Ok(())
 }
 
-pub fn scan(target: &str, path: Option<&Path>) -> Result<Collection> {
+pub fn scan(target: &str, path: Option<&Path>, only: Option<&str>) -> Result<Collection> {
     let mut result = Collection::default();
     if let Some(dir) = path {
         let dir = if dir.ends_with("brain") { dir.parent().context("工作目录无效")? } else { dir };
         let desktop = target == DESKTOP.harness || (target == "antigravity"
             && dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case(DESKTOP.folder)));
-        scan_root(if desktop { DESKTOP } else { CLI }, dir, &mut result)?;
+        scan_root(if desktop { DESKTOP } else { CLI }, dir, only, &mut result)?;
     } else {
         for product in PRODUCTS {
             if matches!(target, "all" | "antigravity") || target == product.harness {
-                scan_root(product, &product.root(), &mut result)?;
+                scan_root(product, &product.root(), only, &mut result)?;
             }
         }
     }

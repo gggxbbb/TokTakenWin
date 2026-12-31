@@ -1,4 +1,4 @@
-use super::{history_batches, valid_id, HISTORY_BYTES, HISTORY_COUNT, PARALLEL};
+use super::{queue::{history_batches, valid_id, HISTORY_BYTES, HISTORY_COUNT}, PARALLEL};
 use crate::{client::Profile, integration, storage, profiles};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{Connection, OpenFlags};
@@ -41,10 +41,9 @@ fn checked_copy() -> Result<Connection> {
     }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let clean: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM secrets WHERE name='device')
-            AND NOT EXISTS(SELECT 1 FROM projects WHERE allowed<>0)
-            AND NOT EXISTS(SELECT 1 FROM turns WHERE sent<>0)
-            AND NOT EXISTS(SELECT 1 FROM live WHERE sent<>0)
+        "SELECT NOT EXISTS(SELECT 1 FROM targets)
+            AND NOT EXISTS(SELECT 1 FROM access WHERE allowed<>0)
+            AND NOT EXISTS(SELECT 1 FROM receipts)
             AND EXISTS(SELECT 1 FROM secrets WHERE name='identity')", [], |r| r.get(0))?;
     ensure!(clean, "只接受未绑定设备、未授权、未发送且已建立本地标识的副本");
     Ok(db)
@@ -60,7 +59,9 @@ fn verify(db: &Connection, expected: &HashSet<String>) -> Result<[u8; 32]> {
     let actual = db.prepare("SELECT project FROM access WHERE target='default' AND allowed=1")?
         .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
     ensure!(&actual == expected, "授权集合与操作不一致");
-    let mut stmt = db.prepare("SELECT id,project FROM turns WHERE sent=0 ORDER BY ended,id")?;
+    let mut stmt = db.prepare("SELECT id,project FROM turns WHERE local_only=0 AND project_conflict=0
+        AND NOT EXISTS(SELECT 1 FROM receipts WHERE target='default' AND record=turns.id AND kind='history')
+        ORDER BY ended,id")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
     let mut eligible = Vec::new();
     for row in rows {

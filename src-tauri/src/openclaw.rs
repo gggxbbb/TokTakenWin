@@ -1,4 +1,4 @@
-use crate::{Collection, opencode::open_db, usage::{self, count, iso, text, timestamp}};
+use crate::{Collection, sources::open_db, usage::{self, count, iso, text, timestamp}};
 use anyhow::{Context,Result,ensure};
 use rusqlite::types::ValueRef;
 use serde_json::{Value,json};
@@ -32,6 +32,7 @@ fn request(msg:&Value,id:String,index:usize,at:i64)->Option<Value> {
 struct Session {
     id:String,
     cwd:Option<String>,
+    workspace_conflict:bool,
     invalid:bool,
     rows:Vec<Value>,
 }
@@ -45,8 +46,8 @@ impl Session {
             }
             if let Some(dir)=text(&row["cwd"]) {
                 let key=crate::project_key(dir);
-                self.invalid |= self.cwd.is_some() && self.cwd!=key;
-                self.cwd=key;
+                self.workspace_conflict |= key.is_none() || (self.cwd.is_some() && self.cwd!=key);
+                self.cwd=key.filter(|_|!self.workspace_conflict);
             }
             self.invalid |= matches!(text(&row["agentHarnessId"]),Some("codex"|"claude-cli"|"pi"));
             return;
@@ -104,7 +105,8 @@ impl Session {
             Some("error")=>"error",Some("aborted")=>"cancelled",_=>"completed",
         };
         out.turns.push(json!({"sessionId":self.id,"turnId":id,"harness":"openclaw","status":status,
-            "projectKey":self.cwd,"startedAt":iso(start),"endedAt":iso(end),
+            "projectKey":self.cwd,"workspaceConflict":self.workspace_conflict,
+            "startedAt":iso(start),"endedAt":iso(end),
             "durationMs":usage::elapsed(start,end),"requests":requests}));
     }
 }
@@ -115,9 +117,10 @@ fn read_sqlite(path:&Path,only:Option<&str>,out:&mut Collection)->Result<()> {
         .query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<HashSet<_>>>()?;
     if cols.is_empty(){return Ok(())}
     let binary=if cols.contains("event_zstd"){"event_zstd"}else{"NULL"};
+    let filter=if only.is_some() {"WHERE session_id=?1"} else {""};
     let mut q=db.prepare(&format!("SELECT session_id,event_json,{binary} FROM transcript_events
-        WHERE (?1 IS NULL OR session_id=?1) ORDER BY session_id,seq"))?;
-    let mut rows=q.query([only])?;
+        {filter} ORDER BY session_id,seq"))?;
+    let mut rows=q.query(rusqlite::params_from_iter(only))?;
     let mut current=Session::default();
     while let Some(row)=rows.next()? {
         let id:String=row.get(0)?;
@@ -147,18 +150,19 @@ fn history(dir:&Path,only:Option<&str>)->Result<Collection> {
         if name=="openclaw-agent.sqlite" || (dir.is_file() && (name.ends_with(".db")||name.ends_with(".sqlite"))) {
             read_sqlite(file,only,&mut out)?;
         } else if name.ends_with(".jsonl") && (dir.is_file() || file.parent().is_some_and(|p|p.ends_with("sessions"))) {
+            if let Some(id) = only
+                && !crate::usage::session_matches(file,id)? { continue; }
             let mut session=Session::default();
             usage::json_lines(file,|_,v|session.push(v))?;
             if only.is_none_or(|s|s==session.id){session.finish(&mut out);}
         }
     }
-    let mut seen=HashSet::new();
-    out.turns.retain(|row|seen.insert(row["turnId"].to_string()));
+    crate::sources::merge_duplicates(&mut out.turns)?;
     Ok(out)
 }
 
-pub fn scan(dir:Option<&Path>)->Result<Collection> {
-    history(dir.unwrap_or(&root().join("agents")),None)
+pub fn scan(dir:Option<&Path>,only:Option<&str>)->Result<Collection> {
+    history(dir.unwrap_or(&root().join("agents")),only)
 }
 
 pub fn collect(input:&Value,event:&str)->Result<Collection> {

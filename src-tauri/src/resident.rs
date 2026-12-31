@@ -64,10 +64,16 @@ fn wide(text:&str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+fn event_name(name:&str)->Vec<u16> {
+    use sha2::{Digest,Sha256};
+    let path=integration::root().to_string_lossy().to_lowercase();
+    wide(&format!("{name}.{:x}",Sha256::digest(path.as_bytes())))
+}
+
 fn event(name:&str) -> Result<OwnedHandle> {
     // 自动重置事件允许同一时刻的多个唤醒合并为一次队列检查。
     unsafe {
-        let raw = CreateEventW(ptr::null(),0,0,wide(name).as_ptr());
+        let raw = CreateEventW(ptr::null(),0,0,event_name(name).as_ptr());
         if raw.is_null() {return Err(io::Error::last_os_error().into())}
         Ok(OwnedHandle::from_raw_handle(raw))
     }
@@ -78,7 +84,7 @@ fn open(name:&str) -> Result<Option<OwnedHandle>> {
         let raw = if name==INSTALL {
             OpenMutexW(MUTEX_MODIFY_STATE,0,wide(name).as_ptr())
         } else {
-            OpenEventW(EVENT_MODIFY_STATE,0,wide(name).as_ptr())
+            OpenEventW(EVENT_MODIFY_STATE,0,event_name(name).as_ptr())
         };
         if raw.is_null() {
             let e=io::Error::last_os_error();
@@ -216,12 +222,15 @@ pub fn run(builder:tauri::Builder<tauri::Wry>, silent:bool) -> Result<()> {
             // 首次运行或采集规则升级后补扫历史，失败时留待下次重新读取。
             report((|| -> Result<()> {
                 let db=storage::open()?;
-                if crate::app::needs_index(&db)? {crate::app::scan()?;}
+                if crate::history::needs_index(&db)? && !db.prepare(
+                    "SELECT 1 FROM preferences WHERE key='retryScan'")?.exists([])? {
+                    crate::history::scan()?;
+                }
                 Ok(())
             })());
-            let mut relay=crate::relay::Relay::default();
+            let mut workers=sender::Workers::default();
             loop {
-                report(sender::background(&mut relay));
+                report(sender::background(&mut workers));
                 if let Err(mpsc::RecvTimeoutError::Disconnected)=rx.recv_timeout(Duration::from_secs(30)) {return}
             }
         });

@@ -1,26 +1,10 @@
-use crate::{app,client::Profile,integration,login,profiles,resident,sender,storage};
+use crate::{app,catalog,client::Profile,history,integration,login,profiles,resident,sender,storage};
 use anyhow::{Context,Result,bail,ensure};
 use clap::{Args,Parser,Subcommand};
 use serde_json::{Value,json};
 use std::{io::{self,Read},path::PathBuf,thread,time::Duration};
 
 const DEFAULT_API:&str="https://token.nullatom.com";
-
-pub fn harness(name:&str)->Result<&'static str>{
-    match name.trim().to_ascii_lowercase().as_str(){
-        ""|"all"=>Ok("all"),
-        "agy"|"antigravity"=>Ok("antigravity"),
-        "antigravity-app"=>Ok("antigravity-app"),
-        "antigravity-cli"=>Ok("antigravity-cli"),
-        "claude"|"claude-code"=>Ok("claude-code"),
-        "deepseek"|"deepseek-harness"|"dsh"=>Ok("deepseek-harness"),
-        "codex"|"codex-app"|"codex-cli"=>Ok("codex"),
-        "opencode"=>Ok("opencode"),
-        "openclaw"=>Ok("openclaw"),
-        "pi"|"pi-coding-agent"=>Ok("pi"),
-        _=>bail!("未知应用，请运行 ttw list 查看可用名称"),
-    }
-}
 
 #[derive(Parser)]
 #[command(name="ttw",version,about="TokTakenWin · Windows 本地用量统计与 TokTaken 同步")]
@@ -29,12 +13,15 @@ struct Cli {
     command:Action,
 }
 
-#[derive(Subcommand)]
-enum Action {
+#[derive(Subcommand,serde::Deserialize)]
+#[serde(tag="op",rename_all="camelCase",deny_unknown_fields)]
+pub enum Action {
     /// 浏览器登录、安装钩子并导入本地历史
     #[command(alias="init",alias="configure")]
+    #[serde(skip)]
     Setup(Login),
     /// 在默认浏览器中独立授权设备
+    #[serde(skip)]
     Login(Login),
     /// 列出支持的应用
     List,
@@ -50,52 +37,58 @@ enum Action {
     /// 卸载钩子并恢复原有配置
     Uninstall(Hooks),
     /// 查看本机状态并检查服务连通性
-    Status { #[arg(long)] json:bool, #[arg(long)] offline:bool },
+    Status { #[arg(long)] #[serde(default)] json:bool, #[arg(long)] #[serde(default)] offline:bool },
     /// 读取历史记录并同步已授权的用量
-    Sync(app::History),
+    Sync(history::History),
     /// 只导入到本地数据库
-    Index(app::History),
+    Index(history::History),
     /// 发送已授权项目的待发用量
-    Flush { #[arg(long)] max:Option<usize>, #[arg(long)] quiet:bool, #[arg(long)] upstream:Option<String> },
+    Flush { #[arg(long)] max:Option<usize>, #[arg(long)] #[serde(default)] quiet:bool, #[arg(long)] upstream:Option<String> },
     /// 查看、启动或停止常驻后台
+    #[serde(skip)]
     Relay { #[arg(default_value="status",value_parser=["status","serve","start","stop"])] action:String,
         #[arg(long)] quiet:bool, #[arg(long)] json:bool },
     /// 诊断数据库和发送队列，可将通过检查的失败记录重新加入队列
-    Doctor { #[arg(long)] repair:bool, #[arg(long)] upstream:Option<String> },
+    Doctor { #[arg(long)] #[serde(default)] repair:bool, #[arg(long)] upstream:Option<String> },
     /// 设置本地别名和各服务的项目权限
+    #[serde(skip)]
     Projects { #[command(subcommand)] action:Project },
     /// 客户端更新和开机自启
+    #[serde(skip)]
     App { #[command(subcommand)] action:Desktop },
 }
 
 #[derive(Args)]
-struct Login {
+pub struct Login {
     #[arg(long,default_value=DEFAULT_API)]
     api_url:String,
 }
 
-#[derive(Args)]
-struct Hooks {
+#[derive(Args,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hooks {
     #[arg(default_value="all")] harness:String,
     #[arg(long)] dir:Option<PathBuf>,
-    #[arg(long)] verbose:bool,
-    #[arg(long)] force:bool,
+    #[arg(long)] #[serde(default)] verbose:bool,
+    #[arg(long)] #[serde(default)] force:bool,
 }
 
-#[derive(Args)]
-struct Device {
+#[derive(Args,Default,serde::Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct Device {
     #[arg(long)] api_url:Option<String>,
     /// 使用 - 从标准输入读取密钥
     #[arg(long)] device_key:Option<String>,
     #[arg(long)] timeout_ms:Option<u64>,
 }
 
-#[derive(Subcommand)]
-enum Config {
+#[derive(Subcommand,serde::Deserialize)]
+#[serde(tag="op",rename_all="camelCase",rename_all_fields="camelCase",deny_unknown_fields)]
+pub enum Config {
     Show,
     Path,
     Set {
-        #[command(flatten)] device:Device,
+        #[command(flatten)] #[serde(default)] device:Device,
         #[arg(long,action=clap::ArgAction::Set)] disabled:Option<bool>,
         #[arg(long,action=clap::ArgAction::Set)] debug:Option<bool>,
         #[arg(long)] upstream:Option<String>,
@@ -104,10 +97,11 @@ enum Config {
     },
 }
 
-#[derive(Subcommand)]
-enum Upstream {
+#[derive(Subcommand,serde::Deserialize)]
+#[serde(tag="op",rename_all="camelCase",deny_unknown_fields)]
+pub enum Upstream {
     List,
-    Add { name:String, #[command(flatten)] device:Device, #[arg(long)] disabled:bool },
+    Add { name:String, #[command(flatten)] device:Device, #[arg(long)] #[serde(default)] disabled:bool },
     Set { name:String, #[command(flatten)] device:Device, #[arg(long,action=clap::ArgAction::Set)] enabled:Option<bool> },
     Remove {name:String},
     Enable {name:String},
@@ -117,7 +111,7 @@ enum Upstream {
 }
 
 #[derive(Args)]
-struct Grant {
+pub struct Grant {
     /// 项目编号或 all
     id:String,
     #[arg(long,default_value="default")] upstream:String,
@@ -126,7 +120,7 @@ struct Grant {
 }
 
 #[derive(Subcommand)]
-enum Project {
+pub enum Project {
     List { #[arg(long,default_value="default")] upstream:String },
     Alias {id:String, #[arg(required_unless_present="random")] alias:Option<String>,
         #[arg(long,conflicts_with="alias")] random:bool},
@@ -137,7 +131,7 @@ enum Project {
 }
 
 #[derive(Subcommand)]
-enum Desktop {
+pub enum Desktop {
     Settings,
     Autostart { #[arg(action=clap::ArgAction::Set)] enabled:bool },
     CheckUpdate,
@@ -215,10 +209,7 @@ fn hooks(action:&str,args:Hooks,desktop:bool)->Result<Value>{
     if desktop && let Some(path)=&args.dir {
         ensure!(path.is_absolute() && path.is_dir(),"请选择应用现有配置目录的完整路径");
     }
-    let host = match harness(&args.harness)? {
-        "antigravity" | "antigravity-app" => "antigravity-cli",
-        name => name,
-    };
+    let host=catalog::hook(&args.harness)?;
     let mut result=integration::change(host,action,args.dir.as_deref(),args.force)?;
     if args.verbose {result["directory"]=json!(integration::root());}
     Ok(result)
@@ -254,19 +245,23 @@ fn action(cmd:Action,desktop:bool)->Result<Value>{
             }
             Ok(json!({"connected":true}))
         },
-        Action::List=>Ok(json!({"realtime":integration::HOSTS.iter().copied().chain(["antigravity-app"]).collect::<Vec<_>>(),"historyOnly":["deepseek-harness"],
-            "hooks":integration::status()?})),
+        Action::List=>{
+            let (hooks,errors)=integration::inspect();
+            Ok(json!({"realtime":catalog::hooks().chain(["antigravity-app"]).collect::<Vec<_>>(),
+                "historyOnly":catalog::APPS.iter().filter(|a|a.hook.is_none()).map(|a|a.id).collect::<Vec<_>>(),
+                "hooks":hooks,"hookErrors":errors}))
+        }
         Action::Config{action}=>settings(action.unwrap_or(Config::Show)),
         Action::Upstream{action}=>upstream(action.unwrap_or(Upstream::List)),
         Action::Install(h)=>hooks("install",h,desktop),
         Action::Update(h)=>hooks("update",h,desktop),
         Action::Uninstall(h)=>hooks("uninstall",h,desktop),
         Action::Status{offline,..}=>status(offline),
-        Action::Sync(options)=>app::scan_with(&options,true),
-        Action::Index(options)=>app::scan_with(&options,false),
+        Action::Sync(options)=>history::scan_with(&options,true),
+        Action::Index(options)=>history::scan_with(&options,false),
         Action::Flush{max,upstream,..}=>{
             ensure!(max!=Some(0),"发送上限必须大于零");
-            Ok(json!({"confirmed":sender::send(upstream.as_deref(),None,false,max,None)?}))
+            Ok(json!({"confirmed":sender::send(upstream.as_deref(),None,false,max,None,None)?}))
         },
         Action::Relay{action,..}=>{
             if action=="stop" {resident::shutdown()?;}
@@ -308,12 +303,17 @@ fn parse(args:&[String])->Result<Cli,clap::Error>{
     Cli::try_parse_from(std::iter::once("ttw").chain(args.iter().map(String::as_str)))
 }
 
-pub fn manage(args:&[String])->Result<Value>{
-    let cmd=parse(args).map_err(|_|anyhow::anyhow!("请检查操作参数和输入格式"))?.command;
-    ensure!(matches!(cmd,Action::List|Action::Config{..}|Action::Upstream{..}|Action::Install(_)
-        |Action::Uninstall(_)|Action::Update(_)|Action::Sync(_)|Action::Index(_)|Action::Status{..}
-        |Action::Flush{..}|Action::Doctor{..}),"请通过专用界面执行此操作");
-    ensure!(!args.iter().any(|v|v=="-" || v=="--device-key=-"),"请提供设备密钥");
+pub fn manage(cmd:Action)->Result<Value>{
+    match &cmd {
+        Action::Config{action:Some(Config::Set{device,..})}
+        | Action::Upstream{action:Some(Upstream::Add{device,..}|Upstream::Set{device,..})}
+            => ensure!(device.device_key.as_deref()!=Some("-"),"请提供设备密钥"),
+        Action::Sync(options) if options.include_local
+            => ensure!(options.binding.is_some(),"请确认同步设备"),
+        Action::Login(_)|Action::Setup(_)|Action::Relay{..}|Action::Projects{..}|Action::App{..}
+            => bail!("请通过专用界面执行此操作"),
+        _=>{}
+    }
     action(cmd,true)
 }
 
@@ -333,7 +333,7 @@ pub fn run(args:&[String])->Result<()> {
     let mut result=action(cmd,false)?;
     if setup {
         integration::install()?;
-        result["history"]=app::scan()?;
+        result["history"]=history::scan()?;
         result["hooks"]=integration::status()?;
     }
     if !quiet {

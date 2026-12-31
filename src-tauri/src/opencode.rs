@@ -1,65 +1,11 @@
-use crate::{home, now, project_key, Collection};
-use crate::usage::{self, Activity};
+use crate::{home, Collection, usage::Activity};
+use crate::sources::{open_db, local_project, iso, elapsed, timing, model_fields};
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-pub(crate) fn open_db(file: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    db.pragma_update(None, "trusted_schema", false)?;
-    Ok(db)
-}
-
-pub(crate) fn local_project(raw: &str) -> Option<String> {
-    use std::path::{Component, Prefix};
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return None;
-    }
-    let Component::Prefix(prefix) = path.components().next()? else { return None };
-    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-        return None;
-    }
-    project_key(raw)
-}
-
-pub(crate) fn iso(ms: i64) -> Option<String> {
-    (1..253_402_300_800_000).contains(&ms).then(|| usage::iso(ms))
-}
-
-pub(crate) fn elapsed(a: i64, b: i64) -> i64 {
-    if a > 0 { usage::elapsed(a, b) } else { 0 }
-}
-
-pub(crate) fn timing(turn: &mut Value, activity: Activity, start: i64, end: i64) {
-    if let Some(time) = iso(start) {
-        turn["startedAt"] = json!(time);
-    }
-    turn["endedAt"] = json!(iso(end).unwrap_or_else(now));
-    activity.apply(turn, start, end);
-}
-
-pub(crate) fn model_fields(
-    request: &mut Value,
-    raw: &str,
-    explicit: &str,
-    variant: &str,
-    realtime: bool,
-) {
-    let effort = variant.trim().to_ascii_lowercase();
-    let level = matches!(effort.as_str(), "none" | "low" | "medium" | "high" | "xhigh" | "max")
-        .then_some(effort.as_str());
-    usage::model(request, raw, Some(explicit), level);
-    if realtime && let Some(fields) = request.as_object_mut() {
-        fields.remove("provider");
-        fields.remove("reasoningEffort");
-    }
-}
 
 #[derive(Default)]
 struct Counts {
@@ -108,11 +54,11 @@ fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
 }
 
 // 全局事件订阅可能同时接收多个项目。以事件所属会话的持久化目录核实归属。
-fn pulse_project(id: &str, cwd: Option<&str>) -> Result<Option<String>> {
+fn pulse_project(id: &str, cwd: Option<&str>, batch: &mut Value) -> Result<()> {
     use rusqlite::OptionalExtension;
     let file = database_path();
     if !file.try_exists()? {
-        return Ok(None);
+        return Ok(());
     }
     let db = open_db(&file)?;
     for (table, sql) in [
@@ -124,13 +70,18 @@ fn pulse_project(id: &str, cwd: Option<&str>) -> Result<Option<String>> {
         }
         if let Some(path) = db.query_row(sql, [id], |row| row.get::<_, Option<String>>(0)).optional()? {
             let key = path.as_deref().and_then(local_project);
-            if let Some(claimed) = cwd.filter(|path| !path.is_empty()) && key != local_project(claimed) {
-                return Ok(None);
+            if let Some(project) = key {
+                if let Some(claimed) = cwd.filter(|path| !path.is_empty())
+                    && local_project(claimed).as_ref() != Some(&project) {
+                    batch["workspaceConflict"] = true.into();
+                } else {
+                    batch["projectKey"] = project.into();
+                }
             }
-            return Ok(key);
+            return Ok(());
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 fn pulse(input: &Value, id: &str) -> Result<Collection> {
@@ -141,12 +92,12 @@ fn pulse(input: &Value, id: &str) -> Result<Collection> {
     if !counts.empty() {
         let mut item = counts.usage(true);
         item["requestId"] = json!(format!("{id}:{mid}"));
-        item["occurredAt"] = json!(input["completed"].as_i64().and_then(iso).unwrap_or_else(now));
+        item["occurredAt"] = json!(if input["completed"].is_null() { crate::now() } else {
+            crate::usage::timestamp(&input["completed"]).and_then(iso).context("OpenCode 请求时间无效")?
+        });
         model_fields(&mut item, input["model"].as_str().unwrap_or(""), "", "", true);
         let mut batch = json!({ "harness": "opencode", "sessionId": id, "requests": [item] });
-        if let Some(key) = pulse_project(id, input["cwd"].as_str())? {
-            batch["projectKey"] = json!(key);
-        }
+        pulse_project(id, input["cwd"].as_str(), &mut batch)?;
         result.pulses.push(batch);
     }
     Ok(result)
@@ -157,13 +108,13 @@ pub fn collect(input: &Value, event: &str) -> Result<Collection> {
     match event {
         "session.step.ended" | "session.step.failed" | "message.updated" => pulse(input, id),
         "session.idle" | "session.execution.succeeded" | "session.execution.failed"
-        | "session.execution.interrupted" => read(Some(id),None),
+        | "session.execution.interrupted" => read(Some(id),None,true),
         _ => bail!("不支持的 OpenCode 事件"),
     }
 }
 
-pub fn scan(path:Option<&Path>) -> Result<Collection> {
-    read(None,path)
+pub fn scan(path:Option<&Path>, only:Option<&str>) -> Result<Collection> {
+    read(only,path,false)
 }
 
 struct Session {
@@ -427,14 +378,14 @@ fn read_session(db: &Connection, session: &Session, v2: bool, parts_exist: bool,
     Ok(())
 }
 
-fn read(filter: Option<&str>,source:Option<&Path>) -> Result<Collection> {
+fn read(filter: Option<&str>,source:Option<&Path>,live:bool) -> Result<Collection> {
     let mut result = Collection::default();
     let path = match source {
         Some(dir) if dir.is_dir()=>dir.join("opencode.db"),
         Some(file)=>file.to_owned(),
         None=>database_path(),
     };
-    if !path.try_exists()? && filter.is_none() {
+    if !path.try_exists()? && !live {
         return Ok(result);
     }
     let db = open_db(&path)?;
@@ -453,13 +404,13 @@ fn read(filter: Option<&str>,source:Option<&Path>) -> Result<Collection> {
         } else {
             "SELECT id,parent_id,directory,version,NULL,NULL,NULL FROM session"
         }.to_owned();
-        sql.push_str(" WHERE (?1 IS NULL OR id=?1)");
+        sql.push_str(if filter.is_some() {" WHERE id=?1"} else {" WHERE 1"});
         if !modern && v2 {
             sql.push_str(" AND NOT EXISTS(SELECT 1 FROM session_v2 s WHERE s.id=session.id)");
         }
         sql.push_str(" ORDER BY time_created");
         let mut stmt = db.prepare(&sql)?;
-        let mut rows = stmt.query([filter])?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(filter))?;
         while let Some(row) = rows.next()? {
             let model = row.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty())
                 .map(|s| serde_json::from_str::<Value>(&s)).transpose()?.unwrap_or_default();
@@ -470,7 +421,7 @@ fn read(filter: Option<&str>,source:Option<&Path>) -> Result<Collection> {
                 version: row.get::<_, Option<String>>(3)?.filter(|s| !s.is_empty()),
                 model, idle: row.get(5)?, outcome: row.get(6)?,
             };
-            read_session(&db, &session, modern, parts_exist, filter.is_some(), &mut result)?;
+            read_session(&db, &session, modern, parts_exist, live, &mut result)?;
         }
     }
     Ok(result)

@@ -180,12 +180,13 @@ struct Compact {
     standalone: Option<Turn>,
 }
 
-fn read(path: &Path) -> Result<Vec<Value>> {
+fn read(path: &Path, only: Option<&str>) -> Result<Vec<Value>> {
     let stream = zstd::stream::read::Decoder::new(File::open(path)?)?;
     let mut rows = BufReader::new(stream).lines();
     let header: Value = serde_json::from_str(&rows.next().context("DeepSeek 缺少会话头")??)?;
     ensure!(header["type"] == "session" && header["version"] == 4, "DeepSeek 会话格式不受支持");
     let session = text(&header["id"]).context("DeepSeek 缺少会话标识")?;
+    if only.is_some_and(|id| id != session) { return Ok(Vec::new()); }
     let sub = header["origin"] == "subagent" || header["delegationDepth"].as_u64().unwrap_or(0) > 0;
     let mut turns = Vec::new();
     let mut current: Option<Turn> = None;
@@ -275,26 +276,15 @@ fn read(path: &Path) -> Result<Vec<Value>> {
     Ok(turns)
 }
 
-pub fn scan(source:Option<&Path>) -> Result<Collection> {
+pub fn scan(source:Option<&Path>, only:Option<&str>) -> Result<Collection> {
     let dir = std::env::var_os("DSH_HOME").filter(|p| !p.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| crate::home().join(".dsh")).join("sessions");
-    let mut seen = HashMap::<String, usize>::new();
     let mut out = Collection::default();
     for path in files(source.unwrap_or(&dir), usize::MAX, "session.v4.jsonl.zstd")? {
         if path.file_name().and_then(|p| p.to_str()) == Some("session.v4.jsonl.zstd") {
-            for turn in read(&path)? {
-                let id = text(&turn["turnId"]).context("DeepSeek 缺少回合标识")?;
-                if let Some(&index) = seen.get(id) {
-                    if out.turns[index]["projectKey"] != turn["projectKey"]
-                        && let Some(fields) = out.turns[index].as_object_mut() {
-                        fields.remove("projectKey");
-                    }
-                } else {
-                    seen.insert(id.to_owned(), out.turns.len());
-                    out.turns.push(turn);
-                }
-            }
+            out.turns.extend(read(&path,only)?);
         }
     }
+    crate::sources::merge_duplicates(&mut out.turns)?;
     Ok(out)
 }

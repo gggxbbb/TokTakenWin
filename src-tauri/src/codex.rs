@@ -6,20 +6,23 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
-use serde::Deserialize;
+use chrono::DateTime;
+use serde::{Deserialize, Serialize};
+use crate::sources::iso;
 use serde_json::{json, Value};
 
 use crate::{Collection, usage::{Activity, model, pulse, text}};
 
 #[cfg(test)]
 mod history_tests;
+mod cursor;
+pub use cursor::Cursor;
 
 fn compressed(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
 }
 
-fn file_session(path: &Path) -> String {
+pub fn file_session(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let bare = name.trim_end_matches(".zst").trim_end_matches(".jsonl");
     bare.get(bare.len().saturating_sub(36)..)
@@ -73,7 +76,7 @@ fn existing_path(path: &str) -> Option<PathBuf> {
     archive.is_file().then_some(archive)
 }
 
-pub fn collect(input: &Value, event: &str) -> Result<Collection> {
+pub fn collect(db: &rusqlite::Connection, input: &Value, event: &str) -> Result<Collection> {
     let event = text(&input["hook_event_name"]).unwrap_or(event);
     if !matches!(event, "PostToolUse" | "Stop" | "SessionEnd" | "SubagentStop") {
         return Ok(Collection::default());
@@ -103,6 +106,7 @@ pub fn collect(input: &Value, event: &str) -> Result<Collection> {
     if event == "PostToolUse" && compressed(&path) {
         return Ok(Collection::default());
     }
+    if !compressed(&path) { return cursor::collect(db,&path,input,event); }
     read_rollout(&path, input, event)
 }
 
@@ -129,7 +133,6 @@ struct Fields {
     session_id: Option<String>,
     thread_id: Option<String>,
     forked_from_id: Option<String>,
-    parent_thread_id: Option<String>,
     subagent_history_start_ordinal: Option<u64>,
     source: Value,
     originator: Option<String>,
@@ -210,25 +213,12 @@ fn epoch_ms(value: f64) -> i64 {
     if value > 1e12 { value as i64 } else { (value * 1000.0) as i64 }
 }
 
-fn iso(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .map(|d| d.to_rfc3339_opts(SecondsFormat::Millis, true))
-        .unwrap_or_else(crate::now)
-}
-
-fn token(s: &str) -> bool {
-    s.len() <= 64 && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
-}
-
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Session {
     id: String,
     app: bool,
     version: Option<String>,
     agent: bool,
-    role: Option<String>,
-    parent: Option<String>,
     model: String,
     provider: Option<String>,
     history_start: Option<u64>,
@@ -268,18 +258,11 @@ impl Session {
         let sub = &p.source["subagent"];
         if sub.is_object() || sub.is_string() || p.subagent_history_start_ordinal.is_some() {
             self.agent = true;
-            let spawn = sub.get("thread_spawn").unwrap_or(sub);
-            let role = text(sub).or_else(|| text(&spawn["agent_role"]))
-                .or_else(|| text(&spawn["agent_nickname"])).or_else(|| text(&spawn["role"]));
-            if self.role.is_none() {
-                self.role = role.filter(|s| token(s)).map(str::to_owned);
-            }
-            self.parent = text(&spawn["parent_thread_id"]).or_else(|| text(&spawn["parent_session_id"]))
-                .or(p.parent_thread_id.as_deref()).map(str::to_owned);
         }
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Request {
     response: Option<String>,
     index: usize,
@@ -293,7 +276,7 @@ struct Request {
     usage: Value,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Turn {
     id: String,
     root: Option<String>,
@@ -301,7 +284,7 @@ struct Turn {
     conflicting_cwd: bool,
     start: Option<i64>,
     end: Option<i64>,
-    status: Option<&'static str>,
+    status: Option<String>,
     activity: Activity,
     waits: HashMap<String, i64>,
     boundary: Option<i64>,
@@ -310,7 +293,7 @@ struct Turn {
     requests: Vec<Request>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Rollout {
     session: Session,
     turns: Vec<Turn>,
@@ -427,13 +410,13 @@ impl Rollout {
                 self.active = Some(pos);
             }
             "task_complete" | "turn_aborted" => {
-                turn.status = Some(if kind == "task_complete" {
+                turn.status = Some((if kind == "task_complete" {
                     "completed"
                 } else if matches!(p.reason.as_deref(), Some("cancelled" | "user" | "interrupted")) {
                     "cancelled"
                 } else {
                     "error"
-                });
+                }).to_owned());
                 turn.end = stamp.or_else(|| p.completed_at.map(epoch_ms));
                 turn.ttft = p.time_to_first_token_ms;
             }
@@ -530,6 +513,7 @@ impl Rollout {
             let end = turn.end.or_else(|| turn.requests.last()?.at).or(start);
             // 目录或来源不确定的用量保留在本机，避免借用相邻回合或父代理的授权。
             let mut record = json!({"harness":harness, "sessionId":meta.id});
+            if turn.conflicting_cwd { record["workspaceConflict"] = true.into(); }
             let cwd = turn.cwd.or_else(|| {
                 if meta.mixed || meta.forked { None } else { meta.cwd.clone() }
             });
@@ -547,13 +531,10 @@ impl Rollout {
                 let mut req = json!({"requestId":rid,"usage":request.usage});
                 model(&mut req, &request.model, meta.provider.as_deref(), request.effort.as_deref());
                 if realtime {
-                    requests.push(pulse(&req, json!(request.occurred.map(iso).unwrap_or_else(crate::now))));
+                    requests.push(pulse(&req, json!(request.occurred.and_then(iso))));
                     continue;
                 }
                 req["type"] = json!(if meta.agent { "subagent" } else { "main" });
-                if let Some(role) = &meta.role {
-                    req["subagentRole"] = json!(role);
-                }
                 req["sequence"] = json!(sequence);
                 req["status"] = json!("ok");
                 req["streaming"] = json!(true);
@@ -584,16 +565,13 @@ impl Rollout {
             }
             record["requests"] = Value::Array(requests);
             record["turnId"] = json!(id);
-            record["status"] = json!(turn.status.unwrap_or("completed"));
-            record["endedAt"] = json!(end.map(iso).unwrap_or_else(crate::now));
+            record["status"] = json!(turn.status.as_deref().unwrap_or("completed"));
+            record["endedAt"] = json!(end.and_then(iso));
             if let Some(ms) = start {
                 record["startedAt"] = json!(iso(ms));
             }
             if let Some(version) = &meta.version {
                 record["harnessVersion"] = json!(version);
-            }
-            if let Some(parent) = &meta.parent {
-                record["tags"] = json!({"parentThreadId":parent});
             }
             if event == "SubagentStop" && let (Some(session), Some(parent)) =
                 (text(&input["session_id"]), text(&input["turn_id"])) {
@@ -619,28 +597,38 @@ fn read_rollout(path: &Path, input: &Value, event: &str) -> Result<Collection> {
     } else {
         Box::new(file)
     };
-    let child = event == "SubagentStop";
+    let mut state = new_state(path,input,event);
+    read_lines(&mut state,source,0,false).context("读取 Codex 会话失败")?;
+    Ok(state.finish(input,event,archive))
+}
+
+fn new_state(path:&Path,input:&Value,event:&str) -> Rollout {
     let mut state = Rollout::default();
     state.session.id = file_session(path);
-    state.session.agent = child;
-    if child {
-        state.session.role = text(&input["agent_type"]).filter(|s| token(s)).map(str::to_owned);
-    }
+    state.session.agent = event == "SubagentStop";
     state.session.model = text(&input["model"]).unwrap_or("unknown").to_owned();
+    state
+}
+
+fn read_lines(state:&mut Rollout, source:impl Read, mut index:usize, incremental:bool) -> Result<(u64,usize)> {
     let mut input_stream = BufReader::with_capacity(128 * 1024, source);
     let mut buffer = Vec::new();
-    let mut index = 0;
+    let mut consumed=0;
     loop {
         buffer.clear();
-        if input_stream.read_until(b'\n', &mut buffer)? == 0 {
-            break;
-        }
-        // 历史记录的请求 ID 使用从零开始的物理行号，空行和残缺行也计入。
+        let bytes=input_stream.read_until(b'\n', &mut buffer)?;
+        if bytes == 0 || (incremental && !buffer.ends_with(b"\n")) { break; }
         let raw = buffer.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buffer);
-        if let Ok(line) = serde_json::from_slice::<Line>(raw) {
-            state.ingest(line, index);
+        if !raw.iter().all(u8::is_ascii_whitespace) {
+            let line = match serde_json::from_slice::<Line>(raw) {
+                Ok(line) => line,
+                Err(err) if err.is_eof() && !buffer.ends_with(b"\n") => break,
+                Err(err) => return Err(err).with_context(||format!("Codex 第 {} 行格式无效",index+1)),
+            };
+            state.ingest(line,index);
         }
+        consumed += bytes as u64;
         index += 1;
     }
-    Ok(state.finish(input, event, archive))
+    Ok((consumed,index))
 }

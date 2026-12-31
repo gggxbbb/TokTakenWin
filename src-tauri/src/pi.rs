@@ -39,7 +39,8 @@ impl Turn {
 
     fn close(self, sid: &str, project: Option<&str>, out: &mut Collection) {
         let Some(last) = self.requests.last() else { return };
-        let ended = self.end.or(self.start).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let ended = self.end.or(self.start).or_else(|| timestamp(&last["startedAt"]));
+        let ended = ended.unwrap_or(0);
         let start = self.start.or_else(|| timestamp(&self.requests[0]["startedAt"])).unwrap_or(ended);
         let status = match text(&last["status"]) {
             Some("cancelled") => "cancelled",
@@ -48,7 +49,7 @@ impl Turn {
         };
         let mut turn = json!({
             "sessionId": sid, "turnId": format!("{sid}:{}", self.anchor), "harness":"pi",
-            "startedAt":iso(start), "endedAt":iso(ended), "status":status,
+            "startedAt":crate::sources::iso(start), "endedAt":crate::sources::iso(ended), "status":status,
         });
         if let Some(project) = project { turn["projectKey"] = project.into(); }
         self.activity.apply(&mut turn, start, ended);
@@ -71,18 +72,24 @@ fn session_project(header: &Value, hook: Option<&Value>) -> Option<String> {
     Some(key)
 }
 
-fn live_project(hook: &Value) -> Result<Option<String>> {
+fn live_project(hook: &Value, batch: &mut Value) -> Result<()> {
     let Some(name) = text(&hook["sessionFile"]) else {
         // 无文件会话的目录来自 Pi 当前会话上下文。
-        return Ok(text(&hook["cwd"]).and_then(crate::project_key));
+        batch["projectKey"] = json!(text(&hook["cwd"]).and_then(crate::project_key));
+        return Ok(());
     };
     let path = Path::new(name);
-    if !path.is_absolute() || !path.try_exists()? { return Ok(None); }
+    if !path.is_absolute() || !path.try_exists()? { return Ok(()); }
     let mut first = String::new();
     BufReader::new(File::open(path)?).read_line(&mut first)?;
-    if first.trim().is_empty() { return Ok(None); }
+    if first.trim().is_empty() { return Ok(()); }
     let header: Value = serde_json::from_str(first.trim_start_matches('\u{feff}').trim())?;
-    Ok(session_project(&header, Some(hook)))
+    if let Some(key) = session_project(&header, Some(hook)) {
+        batch["projectKey"] = key.into();
+    } else if session_project(&header, None).is_some() {
+        batch["workspaceConflict"] = true.into();
+    }
+    Ok(())
 }
 
 fn transcript(path: &Path, hook: Option<&Value>, out: &mut Collection) -> Result<()> {
@@ -90,6 +97,8 @@ fn transcript(path: &Path, hook: Option<&Value>, out: &mut Collection) -> Result
     let mut session = hook.and_then(|h| text(&h["sessionId"]))
         .unwrap_or_else(|| stem.split_once('_').map_or(stem, |(_, sid)| sid)).to_owned();
     let mut project = None;
+    let first_turn = out.turns.len();
+    let mut workspace_conflict = false;
     let mut cutoff = None;
     let mut active_model = String::from("unknown");
     let mut provider = None;
@@ -101,7 +110,10 @@ fn transcript(path: &Path, hook: Option<&Value>, out: &mut Collection) -> Result
         match kind {
             Some("session") => {
                 if let Some(id) = text(&entry["id"]) { session = id.into(); }
-                project = session_project(entry, hook);
+                let next = session_project(entry, hook);
+                workspace_conflict |= (next.is_none() && session_project(entry, None).is_some())
+                    || (project.is_some() && project != next);
+                project = next;
                 if text(&entry["parentSession"]).is_some() { cutoff = at; }
                 return;
             }
@@ -183,6 +195,12 @@ fn transcript(path: &Path, hook: Option<&Value>, out: &mut Collection) -> Result
     if let Some(turn) = segment && (turn.terminal || (hook.is_some() && !turn.activity.pending())) {
         turn.close(&session, project.as_deref(), out);
     }
+    if workspace_conflict {
+        for turn in &mut out.turns[first_turn..] {
+            turn["projectKey"] = Value::Null;
+            turn["workspaceConflict"] = true.into();
+        }
+    }
     Ok(())
 }
 
@@ -199,7 +217,7 @@ pub fn collect(input: &Value, event: &str) -> Result<Collection> {
             model(&mut req, text(&msg["model"]).unwrap_or("unknown"), None, None);
             let at = timestamp(&msg["timestamp"]).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
             let mut batch = json!({"harness":"pi", "sessionId":sid, "requests":[pulse(&req, at.into())]});
-            if let Some(key) = live_project(input)? { batch["projectKey"] = key.into(); }
+            live_project(input, &mut batch)?;
             out.pulses.push(batch);
         }
         "agent_end" | "session_shutdown" => {
@@ -218,9 +236,10 @@ pub fn collect(input: &Value, event: &str) -> Result<Collection> {
     Ok(out)
 }
 
-pub fn scan(dir:Option<&Path>) -> Result<Collection> {
+pub fn scan(dir:Option<&Path>,only:Option<&str>) -> Result<Collection> {
     let mut out = Collection::default();
     for file in files(dir.unwrap_or(&root()), usize::MAX, ".jsonl")? {
+        if let Some(id) = only && !crate::usage::session_matches(&file,id)? { continue; }
         transcript(&file, None, &mut out)?;
     }
     Ok(out)

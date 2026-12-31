@@ -1,5 +1,7 @@
-import { useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { CodexTrust, HookStatus } from "./hooks";
+import { defaultEndpoint, hookLabel, integer as number, manage, type HistoryRequest, type Names,
+  type Operation, type Snapshot, type Target } from "./model";
 import { Badge } from "@cloudflare/kumo/components/badge";
 import { Banner } from "@cloudflare/kumo/components/banner";
 import { Button } from "@cloudflare/kumo/components/button";
@@ -12,12 +14,7 @@ import { Table } from "@cloudflare/kumo/components/table";
 import { Tabs } from "@cloudflare/kumo/components/tabs";
 import { PlusIcon, StethoscopeIcon } from "@phosphor-icons/react";
 
-export type Target = {
-  name: string; host: string; apiUrl: string; binding: string; enabled: boolean;
-  timeoutMs: number; autoAllow: boolean; pending: number; livePending: number; failed: number; history: number;
-};
-type Data = { targets: Target[]; paused: boolean; debug: boolean; hooks: Record<string, boolean> };
-type Props = { data: Data; applications: Record<string, string>; reload: () => void };
+type Props = { data: Snapshot; applications: Names; reload: () => void; tab: string; setTab: (value: string) => void };
 type Report = { unassigned: number; failed: number; requeued: number; running: boolean; database: string;
   targets: (Target & { health?: { ok: boolean; error?: string; status?: number } })[] };
 type Scan = { added: number; matched: number; confirmed: number; tokens: number; requests: number; elapsedMs: number };
@@ -28,21 +25,14 @@ const tabs = [
   { value: "services", label: "同步服务" }, { value: "history", label: "历史与队列" },
   { value: "hooks", label: "应用钩子" },
 ];
-const names = ["codex", "antigravity-cli", "claude-code", "opencode", "pi", "openclaw"];
-const historyNames = ["all", ...names.flatMap(id => id === "antigravity-cli" ? ["antigravity-app", id] : [id]), "deepseek-harness"];
-export const hookLabel = (apps: Props["applications"], id: string) =>
-  id === "antigravity-cli" ? apps.antigravity : apps[id] ?? id;
 const actions = { install: "安装", update: "更新", uninstall: "卸载" };
-const number = new Intl.NumberFormat("zh-CN");
-const manage = <T,>(args: string[]) => invoke<T>("manage", { args });
-const option = (name: string, value: string) => value.trim() ? ["--" + name, value.trim()] : [];
 
 function EditDialog({ dialog, close, applications, reload }: {
   dialog: Dialog; close: () => void; applications: Props["applications"]; reload: () => void;
 }) {
   const target = dialog.type === "hook" ? undefined : dialog.target;
   const [name, setName] = useState(target?.name ?? "");
-  const [url, setUrl] = useState(target?.apiUrl ?? "https://token.nullatom.com");
+  const [url, setUrl] = useState(target?.apiUrl ?? defaultEndpoint);
   const [secret, setSecret] = useState("");
   const [timeout, setTimeoutMs] = useState(String(target?.timeoutMs ?? 30000));
   const [directory, setDirectory] = useState("");
@@ -55,12 +45,12 @@ function EditDialog({ dialog, close, applications, reload }: {
     setBusy(true);
     try {
       if (dialog.type === "service") {
-        await manage(["upstream", target ? "set" : "add", name.trim(), "--api-url", url.trim(),
-          ...option("device-key", secret), "--timeout-ms", timeout]);
+        await manage({ op: "upstream", action: { op: target ? "set" : "add", name: name.trim(),
+          device: { apiUrl: url.trim(), deviceKey: secret.trim() || undefined, timeoutMs: Number(timeout) } } });
       } else if (dialog.type === "hook") {
-        await manage([dialog.action, dialog.id, ...option("dir", directory), ...(dialog.action === "update" ? ["--force"] : [])]);
+        await manage({ op: dialog.action, harness: dialog.id, dir: directory.trim() || undefined, force: dialog.action === "update" });
       } else {
-        await manage(["upstream", "remove", dialog.target.name]);
+        await manage({ op: "upstream", action: { op: "remove", name: dialog.target.name } });
       }
       reload();
       close();
@@ -106,8 +96,9 @@ function EditDialog({ dialog, close, applications, reload }: {
   </LayerDialog.Root>;
 }
 
-export function Management({ data, applications, reload }: Props) {
-  const [tab, setTab] = useState("services");
+export function Management({ data, applications, reload, tab, setTab }: Props) {
+  const names = data.apps.filter(app => app.hook === app.id).map(app => app.id);
+  const historyNames = ["all", ...data.apps.filter(app => app.history === app.id).map(app => app.id)];
   const [dialog, setDialog] = useState<Dialog>();
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -120,9 +111,18 @@ export function Management({ data, applications, reload }: Props) {
   const [directory, setDirectory] = useState("");
   const [concurrency, setConcurrency] = useState("6");
   const [repeat, setRepeat] = useState(false);
+  const [includeLocal, setIncludeLocal] = useState(false);
+  const [approval, setApproval] = useState<HistoryRequest>();
   const [max, setMax] = useState("");
+  useEffect(() => {
+    setError("");
+    setResult("");
+    setReport(undefined);
+  }, [tab]);
   const on = !!busy;
-  const destination = option("upstream", target);
+  const destination = data.targets.find(t => t.name === target);
+  const upstream = target || undefined;
+  const reading = on || data.scan?.phase === "running";
   const synced = !data.paused && data.targets.some(t => t.enabled && (!target || t.name === target));
   async function execute(command: string, request: () => Promise<string>) {
     setBusy(command);
@@ -137,23 +137,44 @@ export function Management({ data, applications, reload }: Props) {
       setBusy("");
     }
   }
-  function toggle(args: string[]) {
-    return execute("setting", async () => { await manage(args); return ""; });
+  function toggle(operation: Operation) {
+    return execute("setting", async () => { await manage(operation); return ""; });
   }
   function inspect(kind: "status" | "repair" | "doctor") {
     return execute(kind, async () => {
-      const info = await manage<Report>(kind === "status" ? ["status", "--json"] :
-        ["doctor", ...destination, ...(kind === "repair" ? ["--repair"] : [])]);
+      const info = await manage<Report>(kind === "status" ? { op: "status" } :
+        { op: "doctor", upstream, repair: kind === "repair" });
       setReport(info);
       return kind === "repair" ? "已重新加入队列 " + info.requeued + " 条" : "";
     });
   }
   function scan(mode: "index" | "sync" | "preview") {
+    const sync = mode === "sync";
+    const request: HistoryRequest = {
+      op: sync ? "sync" : "index", harness, since: since.trim() || undefined,
+      session: session.trim() || undefined, dataDir: directory.trim() || undefined, concurrency: Number(concurrency),
+      upstream: sync ? upstream : undefined, binding: sync && includeLocal ? destination?.binding : undefined,
+      includeLocal: sync && includeLocal, includeReported: sync && repeat, dryRun: mode === "preview",
+    };
+    if (!Number.isInteger(request.concurrency) || request.concurrency < 1 || request.concurrency > 16) {
+      setError("扫描并发数必须是 1 至 16 之间的整数");
+      return;
+    }
+    if (request.includeLocal || request.includeReported || (mode === "index" && data.targets.length)) {
+      setApproval(request);
+      return;
+    }
+    return start(request);
+  }
+  function start(request: HistoryRequest) {
+    const mode = request.dryRun ? "preview" : request.op;
+    setApproval(undefined);
     return execute(mode, async () => {
-      const info = await manage<Scan>([mode === "sync" ? "sync" : "index", harness,
-        ...option("since", since), ...option("session", session), ...option("data-dir", directory),
-        "--concurrency", concurrency, ...(mode === "sync" ? destination : []),
-        ...(repeat && mode === "sync" ? ["--include-reported"] : []), ...(mode === "preview" ? ["--dry-run"] : [])]);
+      const pending = manage<Scan>(request);
+      if (!request.dryRun) reload();
+      const info = await pending;
+      if (request.includeLocal) setIncludeLocal(false);
+      if (request.includeReported) setRepeat(false);
       return ["匹配 " + number.format(info.matched) + " 条", number.format(info.tokens) + " Token",
         mode === "preview" ? "预览完成" : "新增 " + info.added + " 条",
         ...(mode === "sync" ? ["服务端确认 " + info.confirmed + " 条"] : []),
@@ -163,9 +184,7 @@ export function Management({ data, applications, reload }: Props) {
   return <>
     <div className="heading">
       <h1>同步与工具</h1>
-      <Tabs tabs={tabs} aria-label="管理选项" value={tab} onValueChange={value => {
-        setTab(value); setError(""); setResult(""); setReport(undefined);
-      }} />
+      <Tabs tabs={tabs} aria-label="管理选项" value={tab} onValueChange={setTab} />
     </div>
     {error && <Banner role="alert" size="sm" variant="error" description={error} />}
     {result && <Banner role="status" size="sm" variant="secondary" description={result} />}
@@ -187,12 +206,13 @@ export function Management({ data, applications, reload }: Props) {
               <Table.Cell><div className="alias"><strong>{t.name}</strong>
                 {status && <Badge variant={status.ok ? "success" : "error"}>{status.ok ? "连接正常" : "连接失败"}</Badge>}</div>
                 <div className="project-path" title={t.apiUrl}>{t.host}</div>
+                {t.retryAt > data.now && <div className="text-kumo-subtle">{t.retryAt - data.now} 秒后重试</div>}
                 {status?.error && <div className="text-kumo-danger">{status.error}</div>}</Table.Cell>
               <Table.Cell>{number.format(t.history)}</Table.Cell>
               <Table.Cell>{number.format(t.pending + t.livePending)}</Table.Cell>
               <Table.Cell>{number.format(t.failed)}</Table.Cell>
               <Table.Cell><Switch aria-label={"启用 " + t.name} disabled={on} checked={t.enabled}
-                onCheckedChange={enabled => toggle(["upstream", enabled ? "enable" : "disable", t.name])} /></Table.Cell>
+                onCheckedChange={enabled => toggle({ op: "upstream", action: { op: enabled ? "enable" : "disable", name: t.name } })} /></Table.Cell>
               <Table.Cell><div className="action-row">
                 <Button size="sm" variant="secondary" onClick={() => setDialog({ type: "service", target: t })}>编辑</Button>
                 <Button size="sm" variant="ghost" onClick={() => setDialog({ type: "remove", target: t })}>移除</Button>
@@ -205,10 +225,10 @@ export function Management({ data, applications, reload }: Props) {
       <LayerCard className="form section">
         <div className="pref-row"><div><strong>暂停同步</strong><p>本机仍会继续记录用量</p></div>
           <Switch checked={data.paused} disabled={on} aria-label="暂停同步"
-            onCheckedChange={v => toggle(["config", "set", "--disabled", String(v)])} /></div>
+            onCheckedChange={disabled => toggle({ op: "config", action: { op: "set", disabled } })} /></div>
         <div className="pref-row"><div><strong>调试日志</strong><p>同步活动中显示未产生新用量的钩子调用</p></div>
           <Switch checked={data.debug} disabled={on} aria-label="调试日志"
-            onCheckedChange={v => toggle(["config", "set", "--debug", String(v)])} /></div>
+            onCheckedChange={debug => toggle({ op: "config", action: { op: "set", debug } })} /></div>
       </LayerCard>
     </>}
     {tab === "history" && <div className="panels tools">
@@ -224,19 +244,25 @@ export function Management({ data, applications, reload }: Props) {
         <Input label="数据目录" value={directory} disabled={harness === "all"} placeholder={harness === "all" ? "选择单个应用后可指定" : "使用应用默认目录"}
           onChange={e => setDirectory(e.target.value)} />
         <Switch label="重新发送已上报的历史记录" checked={repeat} disabled={!synced} onCheckedChange={setRepeat} />
+        {data.localOnly > 0 && <div className="pref-row">
+          <div><strong>包含仅本机的记录</strong>
+            <p>{destination ? "只同步所选范围内已授权的记录" : "请先选择一个同步目标"}</p></div>
+          <Switch checked={includeLocal} disabled={!destination || !synced} aria-label="包含仅本机的记录"
+            onCheckedChange={setIncludeLocal} />
+        </div>}
         <div className="action-row">
-          <Button variant="ghost" disabled={on} loading={busy === "preview"} onClick={() => scan("preview")}>预览</Button>
-          <Button variant="secondary" disabled={on} loading={busy === "index"} onClick={() => scan("index")}>仅导入本机</Button>
-          <Button variant="primary" disabled={on || !synced} loading={busy === "sync"} onClick={() => scan("sync")}>同步已授权项目</Button>
+          <Button variant="ghost" disabled={reading} loading={busy === "preview"} onClick={() => scan("preview")}>预览</Button>
+          <Button variant="secondary" disabled={reading} loading={busy === "index"} onClick={() => scan("index")}>仅导入本机</Button>
+          <Button variant="primary" disabled={reading || !synced} loading={busy === "sync"} onClick={() => scan("sync")}>同步已授权项目</Button>
         </div>
       </LayerCard>
       <LayerCard className="section form">
         <h2>同步目标与队列</h2>
-        <Select label="同步目标" value={target} onValueChange={v => { setTarget(v ?? ""); setReport(undefined); }}
+        <Select label="同步目标" value={target} onValueChange={v => { setTarget(v ?? ""); setIncludeLocal(false); setReport(undefined); }}
           items={[{ value: "", label: "全部已启用服务" }, ...data.targets.map(t => ({ value: t.name, label: t.name }))]} />
         <Input type="number" label="单次发送上限" min={1} value={max} placeholder="全部待发记录" onChange={e => setMax(e.target.value)} />
         <Button variant="secondary" disabled={on || !synced} loading={busy === "flush"} onClick={() => execute("flush", async () => {
-          const reply = await manage<{ confirmed: number }>(["flush", ...destination, ...option("max", max)]);
+          const reply = await manage<{ confirmed: number }>({ op: "flush", upstream, max: max ? Number(max) : undefined });
           return "服务端确认 " + reply.confirmed + " 条";
         })}>发送待处理用量</Button>
         <div className="pref-row">
@@ -249,27 +275,58 @@ export function Management({ data, applications, reload }: Props) {
         </div>}
       </LayerCard>
     </div>}
-    {tab === "hooks" && <LayerCard className="panel">
+    {approval && <LayerDialog.Root open onOpenChange={value => { if (!value) setApproval(undefined); }}>
+      <LayerDialog.Content size="sm" closeLabel="关闭">
+        <LayerDialog.Title>{approval.op === "index" ? "将选中范围保留在本机？" : "确认同步范围"}</LayerDialog.Title>
+        <LayerDialog.Body>
+          <div className="form">
+            <strong>{[applications[approval.harness] ?? "全部应用", approval.since || "全部时间",
+              approval.session || "全部会话", approval.dataDir].filter(Boolean).join(" · ")}</strong>
+            {approval.op === "index" ? <p>所选范围内的现有记录和本次导入的记录都将标记为仅本机。已上传的用量保留在服务端。</p> : <>
+              <p>同步目标为 <strong>{destination ? destination.name + " · " + destination.host : "全部已启用服务"}</strong>。</p>
+              {approval.includeLocal && <p>允许此设备同步范围内已授权项目的仅本机记录。路径和别名仍然只保存在本机。</p>}
+              {approval.includeReported && <p>本次会重新发送范围内已有成功回执的记录。</p>}
+            </>}
+          </div>
+        </LayerDialog.Body>
+        <LayerDialog.Actions dismissLabel="取消">
+          <LayerDialog.Action disabled={reading || (approval.op === "sync" && !synced) ||
+            (approval.includeLocal && destination?.binding !== approval.binding)} onClick={() => start(approval)}>
+            {approval.op === "index" ? "仅导入本机" : "确认同步"}
+          </LayerDialog.Action>
+        </LayerDialog.Actions>
+      </LayerDialog.Content>
+    </LayerDialog.Root>}
+    {tab === "hooks" && <>
+    {data.hookErrors.settings && <Banner variant="error" role="alert" description={data.hookErrors.settings} />}
+    <LayerCard className="panel">
       <div className="panel-title">
         <h2>实时用量采集</h2>
         <Button variant="secondary" size="sm" disabled={on} loading={busy === "refresh"} onClick={() => execute("refresh", async () => {
-          const response = await manage<{ changedFiles: number }>(["update", "all"]);
+          const response = await manage<{ changedFiles: number; hookErrors: Names }>({ op: "update", harness: "all" });
+          if (Object.keys(response.hookErrors).length) {
+            setError(Object.entries(response.hookErrors).map(([id, error]) => hookLabel(applications, id) + " · " + error).join("，"));
+            return "";
+          }
           return response.changedFiles ? "已更新 " + response.changedFiles + " 个文件" : "已安装的钩子均为最新版本";
         })}>更新全部钩子</Button>
       </div>
       <Table aria-label="应用钩子列表">
         <Table.Header><Table.Row><Table.Head>应用</Table.Head><Table.Head>状态</Table.Head><Table.Head>操作</Table.Head></Table.Row></Table.Header>
         <Table.Body>{names.map(id => <Table.Row key={id}>
-          <Table.Cell>{hookLabel(applications, id)}</Table.Cell>
-          <Table.Cell><Badge variant={data.hooks[id] ? "success" : "neutral"} appearance="dot">{data.hooks[id] ? "已安装" : "未安装"}</Badge></Table.Cell>
+          <Table.Cell>{hookLabel(applications, id)}
+            {data.hookErrors[id] && <p className="hook-error">{data.hookErrors[id]}</p>}</Table.Cell>
+          <Table.Cell><HookStatus data={data} id={id} /></Table.Cell>
           <Table.Cell><div className="action-row">
-            {data.hooks[id] && <Button size="sm" variant="ghost" onClick={() => setDialog({ type: "hook", action: "uninstall", id })}>卸载</Button>}
-            <Button size="sm" variant="secondary" onClick={() => setDialog({ type: "hook", action: data.hooks[id] ? "update" : "install", id })}>
-              {data.hooks[id] ? "更新" : "安装"}</Button>
+            {data.hookDetails[id]?.owned && <Button size="sm" variant="ghost" onClick={() => setDialog({ type: "hook", action: "uninstall", id })}>卸载</Button>}
+            <Button size="sm" variant="secondary" onClick={() => setDialog({ type: "hook", action: data.hookDetails[id]?.owned ? "update" : "install", id })}>
+              {data.hookDetails[id]?.disabled ? "启用" : data.hooks[id] ? "更新" : data.hookDetails[id]?.owned ? "修复" : "安装"}</Button>
           </div></Table.Cell>
         </Table.Row>)}</Table.Body>
       </Table>
-    </LayerCard>}
+    </LayerCard>
+    <CodexTrust data={data} />
+    </>}
     {dialog && <EditDialog applications={applications} dialog={dialog} reload={reload} close={() => setDialog(undefined)} />}
   </>;
 }

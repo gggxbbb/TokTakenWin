@@ -1,9 +1,21 @@
-use crate::{client::{Identity,Profile,protect}, integration, profiles, usage::{count,timestamp}, Collection};
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection,OptionalExtension,TransactionBehavior,params};
+use crate::{client::{Identity,Profile,protect}, integration, profiles, usage::count};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection,OptionalExtension,params};
 use serde_json::{Value,json};
 use std::{fs::{self,File},time::Duration};
 use uuid::Uuid;
+
+mod schema;
+mod records;
+pub use records::{insert, Import};
+
+#[cfg(test)]
+pub fn isolated()->Result<Connection> {
+    let db=Connection::open_in_memory()?;
+    db.pragma_update(None,"foreign_keys",true)?;
+    schema::migrate(&db,0)?;
+    Ok(db)
+}
 
 pub fn gate() -> Result<File> {
     let dir = integration::root();
@@ -21,55 +33,11 @@ pub fn open() -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;")?;
     let version=||db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0));
     let initial=version()?;
-    ensure!(initial<=3,"数据库来自更新版本，请先更新 TokTakenWin");
-    if initial==3 {return Ok(db)}
+    ensure!(initial<=schema::VERSION,"数据库来自更新版本，请先更新 TokTakenWin");
+    if initial==schema::VERSION {return Ok(db)}
     let init=File::options().write(true).create(true).truncate(false).open(dir.join("database.lock"))?;
     init.lock()?;
-    if version()? == 0 {
-        db.execute_batch("
-            PRAGMA journal_mode=WAL;
-            BEGIN IMMEDIATE;
-            CREATE TABLE IF NOT EXISTS secrets(name TEXT PRIMARY KEY, value BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS projects(
-                id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, alias TEXT NOT NULL,
-                allowed INTEGER NOT NULL DEFAULT 0 CHECK(allowed IN (0,1)));
-            CREATE TABLE IF NOT EXISTS turns(
-                id TEXT PRIMARY KEY, project TEXT REFERENCES projects(id), harness TEXT NOT NULL,
-                ended INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
-                cache INTEGER NOT NULL, requests INTEGER NOT NULL,
-                payload TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
-            CREATE INDEX IF NOT EXISTS turns_ended ON turns(ended);
-            CREATE INDEX IF NOT EXISTS turns_project ON turns(project,sent);
-            CREATE TABLE IF NOT EXISTS settled(id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS live(
-                id TEXT PRIMARY KEY, project TEXT REFERENCES projects(id), harness TEXT NOT NULL,
-                ended INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
-                cache INTEGER NOT NULL, payload TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS activity(
-                at INTEGER NOT NULL,kind TEXT NOT NULL,n INTEGER NOT NULL,
-                duplicates INTEGER NOT NULL,status INTEGER NOT NULL,error TEXT);
-            CREATE VIEW IF NOT EXISTS usage AS
-                SELECT project,harness,ended,input,output,cache,requests,1 AS turns FROM turns
-                UNION ALL SELECT project,harness,ended,input,output,cache,1,0 FROM live
-                    WHERE ended >= unixepoch()-1800;
-            PRAGMA user_version=1;
-            COMMIT;")?;
-    }
-    if version()? < 2 {
-        profiles::migrate(&db)?;
-    }
-    if version()? == 2 {
-        let tx = db.unchecked_transaction()?;
-        tx.execute_batch("
-            ALTER TABLE activity ADD COLUMN sources TEXT NOT NULL DEFAULT '[]';
-            ALTER TABLE turns ADD COLUMN hook_event TEXT;
-            ALTER TABLE live ADD COLUMN hook_event TEXT;
-            ALTER TABLE turns ADD COLUMN project_conflict INTEGER NOT NULL DEFAULT 0;
-            ALTER TABLE live ADD COLUMN project_conflict INTEGER NOT NULL DEFAULT 0;
-            CREATE TABLE agy_offsets(file BLOB PRIMARY KEY, position INTEGER NOT NULL, anchor BLOB NOT NULL);
-            PRAGMA user_version=3;")?;
-        tx.commit()?;
-    }
+    schema::migrate(&db,version()?)?;
     Ok(db)
 }
 
@@ -91,7 +59,7 @@ pub fn identity(db:&Connection, legacy:Option<Identity>) -> Result<Identity> {
         db.execute("INSERT OR IGNORE INTO secrets VALUES ('identity',?)",[protect(&key,true)?])?;
     }
     let raw = protect(&read()?,false)?;
-    Ok(Identity(raw.try_into().map_err(|_|anyhow::anyhow!("本地标识密钥无效"))?))
+    Identity::load(db, raw.try_into().map_err(|_|anyhow::anyhow!("本地标识密钥无效"))?)
 }
 
 pub fn configure(profile:Option<Profile>, legacy:Option<Identity>) -> Result<()> {
@@ -134,98 +102,6 @@ pub fn rename(id:String,name:String) -> Result<()> {
     Ok(())
 }
 
-fn counters(usage:&Value) -> [u64;3] {
-    [count(&usage["inputTokens"]),count(&usage["outputTokens"]),
-     count(&usage["cacheReadTokens"])+count(&usage["cacheWriteTokens"])]
-}
-
-// 仅用同一会话、同一批请求的工作区证据补齐空归属。保留已有的授权、匿名编号和回执。
-fn restore_project(db:&Connection, id:&str, project:&str, body:&Value, totals:[u64;3]) -> Result<()> {
-    let mut q = db.prepare_cached("SELECT payload FROM turns
-        WHERE id=?1 AND project IS NULL AND project_conflict=0 AND harness=?2
-        AND input=?3 AND output=?4 AND cache=?5
-        AND NOT EXISTS(SELECT 1 FROM receipts WHERE kind='history' AND record=?1)")?;
-    let previous: Option<String> = q.query_row(
-        params![id, body["harness"].as_str(), totals[0], totals[1], totals[2]], |r| r.get(0)
-    ).optional()?;
-    let Some(previous) = previous else { return Ok(()) };
-    let stored: Value = serde_json::from_str(&previous)?;
-    let old = stored["requests"].as_array().context("历史请求记录无效")?;
-    let new = body["requests"].as_array().context("请求记录无效")?;
-    if stored["sessionId"] == body["sessionId"] && old.len() == new.len()
-        && old.iter().zip(new).all(|(a,b)| a["requestId"] == b["requestId"])
-    {
-        db.execute("UPDATE turns SET project=? WHERE id=?", params![project,id])?;
-    }
-    Ok(())
-}
-
-pub fn insert(db:&mut Connection, key:&Identity, data:Collection, event:Option<&str>) -> Result<usize> {
-    if data.turns.is_empty() && data.pulses.is_empty() && data.agy_cursor.is_none() {return Ok(0)}
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut added = 0;
-    tx.execute("DELETE FROM live WHERE ended < unixepoch()-1800",[])?;
-    for turn in data.turns {
-        let body = key.encode(&turn,false)?;
-        let id = body["turnId"].as_str().context("缺少回合编号")?;
-        let mut project = resolve(&tx,&turn)?;
-        let agy = matches!(body["harness"].as_str(), Some("antigravity-app" | "antigravity-cli"));
-        let mut conflict = turn["workspaceConflict"] == true;
-        let ended = timestamp(&body["endedAt"]).context("缺少结束时间")?/1000;
-        let items = body["requests"].as_array().context("缺少请求")?;
-        let mut totals = [0u64;3];
-        for item in items {
-            for (total,value) in totals.iter_mut().zip(counters(&item["usage"])) { *total += value; }
-            if agy && !conflict {
-                conflict = tx.prepare_cached("SELECT 1 FROM live WHERE id=?1 AND
-                    (project_conflict=1 OR (project IS NOT NULL AND ?2 IS NOT NULL AND project<>?2))")?
-                    .exists(params![item["requestId"].as_str(),project])?;
-            }
-        }
-        if conflict { project = None; }
-        let inserted = tx.prepare_cached("INSERT INTO turns(id,project,harness,ended,input,output,cache,requests,payload,hook_event,project_conflict)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")?
-            .execute(params![id,project,body["harness"].as_str(),ended,totals[0],totals[1],totals[2],items.len(),body.to_string(),event,conflict])?;
-        if inserted==0 {
-            tx.prepare_cached("UPDATE turns SET project=NULL,project_conflict=1 WHERE id=?1 AND
-                (?2 OR (project IS NOT NULL AND project IS NOT ?3 AND (?3 IS NOT NULL OR NOT ?4)))")?
-                .execute(params![id,conflict,project,agy])?;
-            if turn["confirmedWorkspace"] == true && let Some(project) = &project {
-                restore_project(&tx,id,project,&body,totals)?;
-            }
-            continue;
-        }
-        added += 1;
-        for item in items {
-            let rid = item["requestId"].as_str().context("缺少请求编号")?;
-            tx.prepare_cached("INSERT OR IGNORE INTO settled VALUES (?)")?.execute([rid])?;
-            tx.prepare_cached("DELETE FROM live WHERE id=?")?.execute([rid])?;
-        }
-    }
-    for pulse in data.pulses {
-        let body = key.encode(&pulse,true)?;
-        let project = resolve(&tx,&pulse)?;
-        for item in body["requests"].as_array().context("缺少实时用量")? {
-            let rid = item["requestId"].as_str().context("缺少实时请求编号")?;
-            let [input,output,cache] = counters(item);
-            let ended = timestamp(&item["occurredAt"]).context("缺少实时请求时间")?/1000;
-            let payload = json!({"harness":body["harness"],"identityVersion":2,"requests":[item]});
-            added += tx.prepare_cached("INSERT INTO live(id,project,harness,ended,input,output,cache,payload,hook_event,project_conflict)
-                SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE NOT EXISTS(SELECT 1 FROM settled WHERE id=?1)
-                ON CONFLICT(id) DO UPDATE SET project=CASE WHEN live.project IS excluded.project THEN live.project END,
-                    project_conflict=live.project_conflict OR excluded.project_conflict OR
-                        (live.project IS NOT NULL AND excluded.project IS NOT NULL AND live.project<>excluded.project),
-                    ended=excluded.ended,input=excluded.input,output=excluded.output,cache=excluded.cache,
-                    payload=excluded.payload,hook_event=excluded.hook_event,sent=0 WHERE excluded.input+excluded.output+excluded.cache
-                    >live.input+live.output+live.cache OR live.project IS NOT excluded.project OR excluded.project_conflict")?
-                .execute(params![rid,project,body["harness"].as_str(),ended,input,output,cache,payload.to_string(),event,pulse["workspaceConflict"]==true])?;
-        }
-    }
-    if let Some(cursor) = data.agy_cursor { cursor.save(&tx)?; }
-    tx.commit()?;
-    Ok(added)
-}
-
 #[derive(serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Origin {
     pub harness: String,
@@ -234,15 +110,21 @@ pub struct Origin {
 
 pub fn log<'a>(db:&Connection,kind:&str,n:usize,duplicates:usize,status:u16,error:Option<&str>,
     origins:impl IntoIterator<Item=&'a Origin>) -> Result<()> {
+    log_delivery(db,None,kind,n,duplicates,status,error,origins)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn log_delivery<'a>(db:&Connection,target:Option<&str>,kind:&str,n:usize,duplicates:usize,status:u16,
+    error:Option<&str>,origins:impl IntoIterator<Item=&'a Origin>)->Result<()> {
     let sources = origins.into_iter().collect::<std::collections::BTreeSet<_>>();
-    db.execute("INSERT INTO activity(at,kind,n,duplicates,status,error,sources) VALUES(unixepoch(),?,?,?,?,?,?)",
-        params![kind,n,duplicates,status,error,serde_json::to_string(&sources)?])?;
+    db.execute("INSERT INTO activity(at,target,kind,n,duplicates,status,error,sources) VALUES(unixepoch(),?,?,?,?,?,?,?)",
+        params![target,kind,n,duplicates,status,error,serde_json::to_string(&sources)?])?;
     db.execute("DELETE FROM activity WHERE rowid <= (SELECT MAX(rowid) FROM activity)-1000",[])?;
     Ok(())
 }
 
 fn recent_activity(db:&Connection) -> Result<Vec<Value>> {
-    let mut q = db.prepare("SELECT at,kind,n,duplicates,status,error,sources FROM activity ORDER BY rowid DESC LIMIT 20")?;
+    let mut q = db.prepare("SELECT at,kind,n,duplicates,status,error,sources,target FROM activity ORDER BY rowid DESC LIMIT 20")?;
     let mut rows = q.query([])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
@@ -259,7 +141,7 @@ fn recent_activity(db:&Connection) -> Result<Vec<Value>> {
             sources.push(json!({"harness":harness, "event":event}));
             message = Some(reason);
         }
-        entries.push(json!({"at":row.get::<_,i64>(0)?,"kind":kind,"count":row.get::<_,i64>(2)?,
+        entries.push(json!({"at":row.get::<_,i64>(0)?,"target":row.get::<_,Option<String>>(7)?,"kind":kind,"count":row.get::<_,i64>(2)?,
             "duplicates":row.get::<_,i64>(3)?,"status":row.get::<_,u16>(4)?,"error":message,"sources":sources}));
     }
     Ok(entries)
@@ -301,7 +183,11 @@ pub fn snapshot(days:i64) -> Result<Value> {
     let daily = groups("date","date(ended,'unixepoch','localtime')","1")?;
     let sources = groups("harness","harness","7 DESC")?;
     let activity = recent_activity(&db)?;
+    let (hooks,errors,details)=integration::details(&db);
+    let welcome:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM preferences WHERE key='welcome' AND value='done')",[],|r|r.get(0))?;
+    let local_only:usize=db.query_row("SELECT count(*) FROM turns WHERE local_only=1",[],|r|r.get(0))?;
     Ok(json!({"host":host,"now":chrono::Utc::now().timestamp(),"pending":sum("pending"),"livePending":sum("livePending"),
         "targets":targets,"paused":paused,"debug":debug,"indexed":indexed,"history":sum("history"),
-        "hooks":integration::status()?,"daily":daily,"sources":sources,"activity":activity}))
+        "welcome":welcome,"scan":crate::history::progress(&db)?,"localOnly":local_only,"apps":crate::catalog::APPS,
+        "hooks":hooks,"hookErrors":errors,"hookDetails":details,"daily":daily,"sources":sources,"activity":activity}))
 }

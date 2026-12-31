@@ -71,7 +71,6 @@ struct Turn {
 struct Source<'a> {
     session: &'a str,
     agent: Option<&'a str>,
-    role: Option<&'a str>,
     parent: Option<&'a str>,
     finalize: bool,
     realtime: bool,
@@ -124,13 +123,10 @@ impl Turn {
                 _ if source.agent.is_some() || row["isSidechain"] == true => "subagent",
                 _ => "main",
             };
-            let mut req = json!({
+            let req = json!({
                 "requestId":id, "sequence":index, "type":kind, "status":"ok", "streaming":true,
                 "model":"unknown", "usage":usage(&Value::Null),
             });
-            if kind == "subagent" && let Some(role) = source.role {
-                req["subagentRole"] = role.into();
-            }
             self.responses.push(Response {
                 request:req, first:at, last:at, prior,
                 api:text(&row["requestRef"]).and_then(|key| self.api.get(key).copied()),
@@ -165,25 +161,27 @@ impl Turn {
             if !last { return; }
             let requests: Vec<Value> = self.responses.iter()
                 .filter(|r| r.identified && billable(&r.request["usage"]))
-                .map(|r| pulse(&r.request, r.last.map(iso).unwrap_or_else(crate::now).into()))
+                .map(|r| pulse(&r.request, json!(r.last.or(r.first).map(iso))))
                 .collect();
             for part in requests.chunks(100) {
                 let mut batch = json!({"sessionId":source.session, "harness":HARNESS,"requests":part});
                 if let Some(key) = &self.project { batch["projectKey"] = key.as_str().into(); }
+                if self.conflict { batch["workspaceConflict"] = true.into(); }
                 out.pulses.push(batch);
             }
             return;
         }
         let settled = self.settled || self.interrupted || self.error || tail.settled;
         if last && !settled && (!source.finalize || self.activity.pending()) { return; }
-        let end = self.end.max(tail.last).max(self.last_other).unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let end = self.end.max(tail.last).max(self.last_other).or(self.start).unwrap_or(0);
         let start = self.start.unwrap_or(end);
         let status = if self.interrupted { "cancelled" } else if self.error { "error" } else { "completed" };
         let mut turn = json!({
             "sessionId":source.session, "turnId":self.id, "harness":HARNESS, "status":status,
-            "startedAt":iso(start), "endedAt":iso(end),
+            "startedAt":crate::sources::iso(start), "endedAt":crate::sources::iso(end),
         });
         if let Some(parent) = source.parent { turn["parentTurnId"] = parent.into(); }
+        if self.conflict { turn["workspaceConflict"] = true.into(); }
         if let Some(key) = &self.project { turn["projectKey"] = key.as_str().into(); }
         if let Some(ver) = &meta.version { turn["harnessVersion"] = ver.as_str().into(); }
         let mut requests = Vec::with_capacity(self.responses.len());
@@ -275,7 +273,7 @@ fn read(path: &Path, source: &Source, mut meta: Metadata, out: &mut Collection) 
 fn session(path: &Path, hook: &Value, event: &str, out: &mut Collection) -> Result<()> {
     let sid = path.file_stem().and_then(|v| v.to_str()).context("Claude Code 会话路径无效")?;
     let source = Source {
-        session:sid, agent:None, role:None, parent:None,
+        session:sid, agent:None, parent:None,
         realtime:event == "PostToolUse", finalize:matches!(event, "Stop" | "SessionEnd"),
     };
     let hook_cwd = text(&hook["session_id"]).filter(|id| *id == sid)
@@ -299,9 +297,8 @@ fn session(path: &Path, hook: &Value, event: &str, out: &mut Collection) -> Resu
         let details: Value = if companion.try_exists()? {
             serde_json::from_reader(File::open(companion)?)?
         } else { Value::Null };
-        let role = if target { text(&hook["agent_type"]) } else { None }.or_else(|| text(&details["agentType"]));
         let sub = Source {
-            session:sid, agent:Some(id), parent:parent.map(String::as_str), role,
+            session:sid, agent:Some(id), parent:parent.map(String::as_str),
             realtime:source.realtime, finalize:target || event == "SessionEnd",
         };
         let meta = Metadata {
@@ -321,11 +318,12 @@ pub fn collect(input: &Value, event: &str) -> Result<Collection> {
     Ok(out)
 }
 
-pub fn scan(dir:Option<&Path>) -> Result<Collection> {
+pub fn scan(dir:Option<&Path>, only:Option<&str>) -> Result<Collection> {
     let root = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty())
         .map(PathBuf::from).unwrap_or_else(|| crate::home().join(".claude")).join("projects");
     let mut out = Collection::default();
     for path in files(dir.unwrap_or(&root), 1, ".jsonl")? {
+        if only.is_some_and(|id| path.file_stem().and_then(|v|v.to_str()) != Some(id)) { continue; }
         session(&path, &Value::Null, "scan", &mut out)?;
     }
     Ok(out)

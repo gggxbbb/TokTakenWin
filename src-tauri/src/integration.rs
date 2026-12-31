@@ -14,9 +14,11 @@ use tempfile::NamedTempFile;
 use toml_edit::DocumentMut;
 
 const CODEX_PLUGIN: &str = "toktaken@toktaken-reporter";
-const EVENTS: [&str; 4] = ["PostToolUse", "Stop", "SubagentStop", "SessionEnd"];
-const AGY_EVENTS: [&str; 2] = ["PostInvocation", "Stop"];
-pub const HOSTS:[&str;6]=["codex","antigravity-cli","claude-code","opencode","pi","openclaw"];
+use crate::catalog::{self,CODEX_EVENTS as EVENTS,AGY_EVENTS};
+mod management;
+mod status;
+pub use management::{change,install,setup,undo};
+pub use status::{detect,inspect,details,status};
 const CLAW_ID:&str="toktaken-telemetry";
 const CLAW_DIR:&str="extensions/toktaken-telemetry";
 const AGY_DIR:&str="config/plugins/toktaken-reporter";
@@ -60,7 +62,7 @@ fn command(host: &str, event: &str) -> String {
 }
 
 // 只备份由安装器接管的字段。账户、凭据和其他插件配置留在各自的原始文件中。
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Backup {
     codex: Option<CodexBackup>,
     agy: BTreeMap<String, String>,
@@ -72,9 +74,11 @@ struct Backup {
     files:BTreeMap<String,BridgeBackup>,
     #[serde(default)]
     openclaw:Option<Value>,
+    #[serde(default)]
+    installed_at:BTreeMap<String,i64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CodexBackup {
     created_file: bool,
     created_hooks: bool,
@@ -83,7 +87,7 @@ struct CodexBackup {
     native_only:bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct BridgeBackup {
     original: Option<String>,
     installed_sha256: String,
@@ -293,6 +297,7 @@ fn replace_commands(
     saved: &mut BTreeMap<String, String>,
     host: &str,
     undo: bool,
+    enable: bool,
 ) -> Result<()> {
     if undo && saved.is_empty() {
         return Ok(());
@@ -312,6 +317,16 @@ fn replace_commands(
         ensure!(doc[section].is_object(),"钩子配置必须是对象");
     }
     let mut changed = false;
+    if agy {
+        if undo && saved.contains_key("_disabled") && doc[section]["enabled"]==true {
+            doc[section]["enabled"]=false.into();
+            changed=true;
+        } else if !undo && enable && doc[section]["enabled"]==false {
+            if !saved.contains_key("_section") {saved.insert("_disabled".into(),String::new());}
+            doc[section]["enabled"]=true.into();
+            changed=true;
+        }
+    }
     let events = if agy { &AGY_EVENTS[..] } else { &EVENTS[..] };
     for &event in events {
         let native = command(host, event);
@@ -526,7 +541,7 @@ fn claw_config(path:PathBuf,changes:&mut Vec<Change>,saved:&mut Option<Value>,un
     Ok(())
 }
 
-fn handle(host:&str,dir:&Path,backup:&mut Backup,changes:&mut Vec<Change>,undo:bool)->Result<()> {
+fn handle(host:&str,dir:&Path,backup:&mut Backup,changes:&mut Vec<Change>,undo:bool,enable:bool)->Result<()> {
     match host {
         "codex"=>{
             codex(dir,changes,backup,undo)?;
@@ -540,11 +555,11 @@ fn handle(host:&str,dir:&Path,backup:&mut Backup,changes:&mut Vec<Change>,undo:b
                     "version":env!("CARGO_PKG_VERSION"),"author":{"name":"TokTakenWin"}});
                 managed(changes,&mut backup.files,host,file,&serde_json::to_vec_pretty(&manifest)?,"",undo)?;
             }
-            replace_commands(folder.join("hooks.json"),changes,&mut backup.agy,host,undo)?;
+            replace_commands(folder.join("hooks.json"),changes,&mut backup.agy,host,undo,enable)?;
             if undo {backup.agy.clear();backup.files.remove(host);}
         }
         "claude-code"=>{
-            replace_commands(dir.join("settings.json"),changes,&mut backup.claude,host,undo)?;
+            replace_commands(dir.join("settings.json"),changes,&mut backup.claude,host,undo,false)?;
             if undo {backup.claude.clear();}
         }
         "openclaw"=>{
@@ -575,75 +590,6 @@ fn handle(host:&str,dir:&Path,backup:&mut Backup,changes:&mut Vec<Change>,undo:b
         }
     }
     Ok(())
-}
-
-pub fn change(host:&str,action:&str,custom:Option<&Path>,force:bool)->Result<Value> {
-    ensure!(host=="all" || HOSTS.contains(&host),"该应用只支持读取历史记录");
-    ensure!(custom.is_none() || host!="all","自定义目录需要选择单个应用");
-    ensure!(matches!(action,"install"|"update"|"uninstall"|"setup"|"restore"),"钩子操作无效");
-    let undo=matches!(action,"uninstall"|"restore");
-    let dir = root();
-    if !undo {
-        ensure!(dir.join("TokTakenWin.exe").is_file(), "请先安装 TokTakenWin.exe");
-    }
-    fs::create_dir_all(&dir)?;
-    let lock = OpenOptions::new().write(true).create(true).truncate(false)
-        .open(dir.join("integration.lock"))?;
-    lock.try_lock().context("另一个进程正在修改钩子配置")?;
-    let path = dir.join("integration-backup.json");
-    let before = read(&path)?;
-    let mut backup = match &before {
-        Some(bytes) => serde_json::from_slice(bytes).context("本机钩子备份格式无效")?,
-        None => Backup::default(),
-    };
-    let mut changes = Vec::new();
-    let mut handled=Vec::new();
-    for id in HOSTS {
-        if host!="all" && id!=host {continue}
-        let owns=backup.owns(id);
-        let default=backup.dir(id);
-        let selected=if let Some(path)=custom {
-            let absolute=std::path::absolute(path)?;
-            ensure!(!owns || absolute==default,"此应用已经使用其他目录，请先卸载对应钩子");
-            absolute
-        } else {default};
-        if !owns {
-            if undo || action=="update" {continue}
-            if host=="all" && (!selected.is_dir() ||
-                (id=="openclaw" && !selected.join(CLAW_DIR).join("dist/index.js").is_file())) {continue}
-            if action=="setup" && before.is_some(){continue}
-        }
-        if action=="update" && !force && registered(id,&selected)? {continue}
-        handle(id,&selected,&mut backup,&mut changes,undo).with_context(||format!("处理 {id} 钩子失败"))?;
-        if undo {backup.custom.remove(id);}else{backup.custom.insert(id.to_owned(),selected);}
-        handled.push(id);
-    }
-    let count=changes.iter().filter(|c|c.before!=c.after).count();
-    let clear=!HOSTS.iter().any(|id|backup.owns(id)) && (before.is_none() || action=="restore");
-    let after=if clear {None}else{Some(serde_json::to_vec_pretty(&backup)?)};
-    let metadata=Change{path,before,after};
-    if undo {changes.push(metadata);}else{changes.insert(0,metadata);}
-    for (i, change) in changes.iter().enumerate() {
-        if let Err(err) = change.write(false) {
-            for written in changes[..i].iter().rev() {
-                written.write(true).context("还原期间目标文件发生变化，已保留钩子备份")?;
-            }
-            return Err(err);
-        }
-    }
-    Ok(json!({"harnesses":handled,"changedFiles":count,"hooks":status()?}))
-}
-
-pub fn install() -> Result<()> {
-    change("all","install",None,false).map(|_|())
-}
-
-pub fn setup() -> Result<()> {
-    change("all","setup",None,false).map(|_|())
-}
-
-pub fn undo() -> Result<()> {
-    change("all","restore",None,false).map(|_|())
 }
 
 fn registered(host:&str,dir:&Path)->Result<bool>{
@@ -691,20 +637,4 @@ fn registered(host:&str,dir:&Path)->Result<bool>{
         });
         count == 1
     }))
-}
-
-pub fn status() -> Result<Value> {
-    let installed = root().join("TokTakenWin.exe").is_file();
-    let backup:Backup=match read(&root().join("integration-backup.json"))? {
-        Some(bytes)=>serde_json::from_slice(&bytes).context("本机钩子备份格式无效")?,
-        None=>Backup::default()
-    };
-    let mut state=json!({});
-    for id in HOSTS {
-        let dir=backup.dir(id);
-        if backup.owns(id) || dir.is_dir() {
-            state[id]=json!(installed && registered(id,&dir)?);
-        }
-    }
-    Ok(state)
 }

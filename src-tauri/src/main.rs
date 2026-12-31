@@ -7,10 +7,13 @@ mod deepseek;
 mod opencode;
 mod pi;
 mod usage;
+mod sources;
+mod catalog;
 mod client;
 mod storage;
 mod sender;
 mod app;
+mod history;
 mod integration;
 mod login;
 mod resident;
@@ -19,6 +22,7 @@ mod profiles;
 mod cli;
 mod openclaw;
 mod relay;
+mod transport;
 pub use client::project_key;
 
 use serde_json::Value;
@@ -29,6 +33,7 @@ pub struct Collection {
     pub turns: Vec<Value>,
     pub pulses: Vec<Value>,
     pub agy_cursor: Option<agy::Cursor>,
+    pub codex_cursor: Option<codex::Cursor>,
 }
 
 pub fn home() -> PathBuf {

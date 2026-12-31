@@ -20,6 +20,7 @@ AutoCloseWindow true
 !define APP "$INSTDIR\TokTakenWin.exe"
 !define UNINSTALLER "$INSTDIR\Uninstall.exe"
 !define SHORTCUT "$SMPROGRAMS\TokTakenWin.lnk"
+!define WV2 "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 
 Name "TokTakenWin"
 OutFile "${RELEASE}\TokTakenWin-${VERSION}-x64-setup.exe"
@@ -41,8 +42,17 @@ Var StartControl
 Var WindowControl
 Var Stage
 Var Previous
+Var HookSelection
+Var HookRow
+Var CodexControl
+Var AgyControl
+Var ClaudeControl
+Var OpenCodeControl
+Var PiControl
+Var HookSkip
 
 Page custom OptionsPage OptionsLeave
+Page custom HooksPage HooksLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_UNCONFIRMPAGE_TEXT_TOP "卸载将关闭 TokTakenWin，恢复原有钩子并取消开机自启。本地用量记录和设置将保留。"
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -77,6 +87,38 @@ Page custom OptionsPage OptionsLeave
     StrCpy $SetupMutex $0
 !macroend
 
+Function CheckWebView
+    verify:
+    ClearErrors
+    ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\${WV2}" "pv"
+    ${If} $0 == ""
+    ${OrIf} $0 == "0.0.0.0"
+        ReadRegStr $0 HKCU "Software\${WV2}" "pv"
+    ${EndIf}
+    ${If} $0 != ""
+    ${AndIf} $0 != "0.0.0.0"
+        ClearErrors
+        Return
+    ${EndIf}
+    ${If} ${Silent}
+    ${OrIf} $Passive == 1
+        DetailPrint "需要 Microsoft Edge WebView2 运行时。安装 x64 常青版后请重新运行安装程序。"
+        SetErrorLevel 2
+        Abort
+    ${EndIf}
+    MessageBox MB_ICONINFORMATION|MB_YESNOCANCEL "需要 Microsoft Edge WebView2 运行时才能打开主窗口。$\r$\n$\r$\n选择“是”打开微软下载页，运行常青版引导程序。$\r$\n离线安装请选择“否”，运行已下载的 x64 常青版独立安装程序。" IDYES online IDNO offline
+    Abort
+    online:
+    ClearErrors
+    ExecShell "open" "https://developer.microsoft.com/microsoft-edge/webview2/"
+    ${If} ${Errors}
+        MessageBox MB_ICONEXCLAMATION|MB_OK "无法打开浏览器，请访问 https://developer.microsoft.com/microsoft-edge/webview2/ 下载运行时。"
+    ${EndIf}
+    offline:
+    MessageBox MB_ICONINFORMATION|MB_RETRYCANCEL "请安装 WebView2 运行时，完成后选择“重试”。$\r$\n离线安装文件为 MicrosoftEdgeWebView2RuntimeInstallerX64.exe。" IDRETRY verify
+    Abort
+FunctionEnd
+
 Function .onInit
     ; Tauri 使用 /P /R /UPDATE 或 /S /R /UPDATE，完成后统一恢复后台。
     ${GetParameters} $0
@@ -89,7 +131,13 @@ Function .onInit
         StrCpy $Passive 1
     ${EndIf}
     !insertmacro InitSetup
+    Call CheckWebView
+    StrCpy $HookSelection "none"
     StrCpy $ShowWindow 0
+    ${IfNot} ${Silent}
+    ${AndIf} $Passive != 1
+        StrCpy $ShowWindow 1
+    ${EndIf}
     StrCpy $AutoStart 1
     ${If} ${FileExists} "${APP}"
         ${If} ${Silent}
@@ -117,14 +165,14 @@ Function OptionsPage
     ${EndIf}
     ${NSD_CreateLabel} 0 2u 100% 26u "安装位置$\r$\n$INSTDIR"
     Pop $0
-    ${NSD_CreateLabel} 0 34u 100% 28u "安装将接管已有的用量统计钩子。安装完成后，TokTakenWin 将在后台运行。"
+    ${NSD_CreateLabel} 0 34u 100% 28u "首次启动会在本机统计历史用量。登录 TokTaken 并授权项目后，可以同步用量。"
     Pop $0
     ${NSD_CreateCheckbox} 0 72u 100% 14u "登录 Windows 时在后台启动"
     Pop $StartControl
     ${NSD_SetState} $StartControl $AutoStart
     ${NSD_CreateCheckbox} 0 94u 100% 14u "安装完成后打开主窗口"
     Pop $WindowControl
-    ${NSD_SetState} $WindowControl ${BST_CHECKED}
+    ${NSD_SetState} $WindowControl $ShowWindow
     nsDialogs::Show
 FunctionEnd
 
@@ -134,6 +182,100 @@ Function OptionsLeave
     ${EndIf}
     ${NSD_GetState} $StartControl $AutoStart
     ${NSD_GetState} $WindowControl $ShowWindow
+FunctionEnd
+
+!macro DetectHook Host Label Control
+    StrCpy ${Control} ""
+    nsExec::ExecToStack /TIMEOUT=10000 '"$PLUGINSDIR\TokTakenWin.exe" --detect ${Host}'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+        ${NSD_CreateLabel} 0 "$HookRowu" 100% 15u "${Label}　配置异常，请在应用内查看"
+        Pop $2
+        IntOp $HookRow $HookRow + 18
+    ${ElseIf} $1 == "new"
+    ${OrIf} $1 == "replace"
+        ${If} $1 == "replace"
+            StrCpy $2 "接管现有统计钩子"
+        ${Else}
+            StrCpy $2 "新增统计钩子"
+        ${EndIf}
+        ${NSD_CreateCheckbox} 0 "$HookRowu" 100% 15u "${Label}　$2"
+        Pop ${Control}
+        ${If} $1 == "new"
+            ${NSD_SetState} ${Control} ${BST_CHECKED}
+        ${EndIf}
+        IntOp $HookRow $HookRow + 18
+    ${EndIf}
+!macroend
+
+!macro SkipHook Control
+    ${If} ${Control} != ""
+        ${NSD_Uncheck} ${Control}
+    ${EndIf}
+!macroend
+
+Function SkipHooks
+    Pop $0
+    !insertmacro SkipHook $CodexControl
+    !insertmacro SkipHook $AgyControl
+    !insertmacro SkipHook $ClaudeControl
+    !insertmacro SkipHook $OpenCodeControl
+    !insertmacro SkipHook $PiControl
+FunctionEnd
+
+Function HooksPage
+    ${If} $Passive == 1
+    ${OrIf} ${FileExists} "$INSTDIR\integration-backup.json"
+        Abort
+    ${EndIf}
+    !insertmacro MUI_HEADER_TEXT "选择实时统计的应用" "仅修改勾选的应用。历史用量可单独导入。"
+    InitPluginsDir
+    ClearErrors
+    File /oname=$PLUGINSDIR\TokTakenWin.exe "${BINARY}"
+    ${If} ${Errors}
+        !insertmacro Fail "无法准备应用检测程序。"
+    ${EndIf}
+    nsDialogs::Create 1018
+    Pop $0
+    ${If} $0 == error
+        !insertmacro Fail "无法创建应用选择页面。"
+    ${EndIf}
+    StrCpy $HookRow 1
+    !insertmacro DetectHook "codex" "Codex" $CodexControl
+    !insertmacro DetectHook "antigravity-cli" "Antigravity 桌面版与 CLI" $AgyControl
+    !insertmacro DetectHook "claude-code" "Claude Code" $ClaudeControl
+    !insertmacro DetectHook "opencode" "OpenCode" $OpenCodeControl
+    !insertmacro DetectHook "pi" "Pi" $PiControl
+    ${If} $HookRow == 1
+        ${NSD_CreateLabel} 0 2u 100% 28u "尚未检测到可配置的应用。可稍后在「同步与工具」中安装钩子。"
+        Pop $0
+    ${Else}
+        ${NSD_CreateButton} 0 94u 66u 16u "全部取消"
+        Pop $HookSkip
+        ${NSD_OnClick} $HookSkip SkipHooks
+    ${EndIf}
+    ${NSD_CreateLabel} 0 116u 100% 27u "接管时会备份原有设置，卸载钩子时恢复。OpenClaw 需要在应用内单独授权。"
+    Pop $0
+    nsDialogs::Show
+FunctionEnd
+
+!macro SelectHook Host Control
+    ${If} ${Control} != ""
+        ${NSD_GetState} ${Control} $0
+        ${If} $0 == ${BST_CHECKED}
+            StrCpy $HookSelection "$HookSelection,${Host}"
+        ${EndIf}
+    ${EndIf}
+!macroend
+
+Function HooksLeave
+    StrCpy $HookSelection "none"
+    !insertmacro SelectHook "codex" $CodexControl
+    !insertmacro SelectHook "antigravity-cli" $AgyControl
+    !insertmacro SelectHook "claude-code" $ClaudeControl
+    !insertmacro SelectHook "opencode" $OpenCodeControl
+    !insertmacro SelectHook "pi" $PiControl
 FunctionEnd
 
 !macro RunCommand Argument Message
@@ -171,7 +313,7 @@ Section "TokTakenWin"
     ${If} ${FileExists} "${APP}"
         DetailPrint "正在等待后台退出…"
         ClearErrors
-        ExecWait '"$Stage" --shutdown' $0
+        ExecWait '"${APP}" --shutdown' $0
         ${If} ${Errors}
         ${OrIf} $0 != 0
             Delete "$Stage"
@@ -201,7 +343,7 @@ Section "TokTakenWin"
     ${EndIf}
 
     ClearErrors
-    ExecWait '"${APP}" --install' $0
+    ExecWait '"${APP}" --install --select $HookSelection' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
         ${If} $Previous != ""

@@ -53,6 +53,15 @@ pub(crate) fn files(root: &Path, depth: usize, suffix: &str) -> Result<Vec<PathB
     Ok(result)
 }
 
+pub fn session_matches(path: &Path, id: &str) -> Result<bool> {
+    let mut line = String::new();
+    BufReader::new(File::open(path)?).read_line(&mut line)?;
+    if line.trim().is_empty() { return Ok(false); }
+    let header: Value = serde_json::from_str(line.trim_start_matches('\u{feff}'))
+        .with_context(||format!("读取会话头失败 {}",path.display()))?;
+    Ok(header["id"] == id)
+}
+
 pub(crate) fn json_lines(path: &Path, mut visit: impl FnMut(usize, &Value)) -> Result<()> {
     let mut reader = BufReader::new(File::open(path)?);
     let mut line = String::new();
@@ -67,7 +76,7 @@ pub(crate) fn json_lines(path: &Path, mut visit: impl FnMut(usize, &Value)) -> R
             match serde_json::from_str::<Value>(raw) {
                 Ok(value) => visit(index, &value),
                 Err(error) if error.is_eof() && !line.ends_with('\n') => break,
-                Err(error) => return Err(error).context("会话 JSONL 记录格式错误"),
+                Err(error) => return Err(error).with_context(||format!("{} 第 {} 行格式无效",path.display(),index+1)),
             }
         }
         index += 1;
@@ -160,7 +169,7 @@ pub(crate) fn pulse(req: &Value, at: Value) -> Value {
 }
 
 // 先扣除各工具等待用户操作的时间，再合并并行执行的区间。
-#[derive(Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Activity {
     work: Vec<(i64, i64, String, bool)>,
     waits: Vec<(i64, i64, Option<String>)>,
